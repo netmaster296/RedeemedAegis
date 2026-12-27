@@ -1,4 +1,4 @@
-//! `aegis-cluster`: Launch the complete local multi-PoP Aegis-Edge Cloud
+//! `aegis-cluster`: Launch the complete local multi-PoP RedeemedAegis Edge Cloud
 //! ($0 spend, 100% `127.0.0.1`).
 //!
 //! Usage:
@@ -35,7 +35,7 @@ fn main() {
     cfg.edge_bind = SocketAddr::from(([127, 0, 0, 1], edge_port));
     cfg.dns_bind = SocketAddr::from(([127, 0, 0, 1], dns_port));
 
-    let cluster = AegisCluster::start(cfg).expect("failed to start Aegis-Edge cluster");
+    let cluster = AegisCluster::start(cfg).expect("failed to start RedeemedAegis cluster");
     let dash = DashboardServer::spawn(
         SocketAddr::from(([127, 0, 0, 1], dash_port)),
         cluster.clone(),
@@ -47,43 +47,52 @@ fn main() {
     println!("=========================================================================");
     println!("  ASM Backend     : {}", aegis_asm::active_backend());
     println!("  Anycast Edge    : http://{}", cluster.edge_addr);
-    println!("  NOC Dashboard   : http://{}", dash.listen_addr);
+    println!("  Splash & NOC UI : http://{}", dash.listen_addr);
+    println!("  Admin Token     : {} (for aegis-ctl POST API)", dash.admin_token());
     println!("  DNS (UDP/DNSSEC): {}", cluster.dns_addr);
     println!("  DoH (RFC 8484)  : http://{}/dns-query", cluster.edge_addr);
     for p in &cluster.pops {
         println!(
-            "  Edge PoP {:<7}: region={:<12} http={} tunnel(UDP)={} gossip(UDP)={}",
-            p.pop_id, p.region, p.http_addr, p.tunnel.local_addr, p.gossip_addr
+            "  Edge PoP {:<7}: node={} region={:<12} http={}",
+            p.pop_id, p.node_id, p.region, p.http_addr
         );
     }
-    println!("  Hidden Origins  : origin-alpha, origin-beta (outbound-only Noise_IK + PQ-PSK)");
+    for rec in cluster.identity_directory.all_records() {
+        if rec.service_name.starts_with("origin-") {
+            println!(
+                "  Hidden Origin   : {:<12} node={} (outbound-only Noise_IK + PQ-PSK, zero public ports)",
+                rec.service_name, rec.node_id
+            );
+        }
+    }
     println!("=========================================================================");
 
     if smoke_test {
-        run_smoke_test(&cluster, dash.listen_addr);
+        run_smoke_test(&cluster, dash.listen_addr, dash.admin_token());
         dash.stop();
         cluster.stop();
         println!("SMOKE TEST: ALL CHECKS PASSED (exit 0)");
         return;
     }
 
-    println!("Cluster running locally on 127.0.0.1. Press Ctrl+C to stop.");
+    println!("RedeemedAegis is live on 127.0.0.1. Open http://{} in your browser! (Ctrl+C to stop)", dash.listen_addr);
     loop {
         thread::sleep(Duration::from_secs(60));
     }
 }
 
-fn run_smoke_test(cluster: &AegisCluster, dash_addr: SocketAddr) {
+fn run_smoke_test(cluster: &AegisCluster, dash_addr: SocketAddr, admin_token: &str) {
     let edge = cluster.edge_addr;
 
-    // 1. Hidden Origin + Cache MISS -> HIT
+    // 1. Hidden Origin + Cache MISS -> HIT + newnet NodeId header
     let r1 = http_request(edge, "GET", "/api/catalog", &[("X-Flow-Key", "smoke-1")], &[]).unwrap();
     assert_eq!(r1.status, 200);
     assert_eq!(r1.header("x-aegis-cache"), Some("MISS"));
+    assert!(r1.header("x-aegis-nodeid").unwrap_or("").starts_with("nn1-"));
     let r2 = http_request(edge, "GET", "/api/catalog", &[("X-Flow-Key", "smoke-1")], &[]).unwrap();
     assert_eq!(r2.status, 200);
     assert_eq!(r2.header("x-aegis-cache"), Some("HIT"));
-    println!("  [PASS] Zero-Trust Origin Tunnel + Edge Cache MISS -> HIT");
+    println!("  [PASS] newnet Certified Origin Tunnel + Edge Cache MISS -> HIT");
 
     // 2. Workers Zero-Origin Edge Compute
     let rw = http_request(edge, "GET", "/edge/hello", &[], &[]).unwrap();
@@ -92,7 +101,7 @@ fn run_smoke_test(cluster: &AegisCluster, dash_addr: SocketAddr) {
     println!("  [PASS] Sandboxed Aegis-Workers Edge Isolate (/edge/hello)");
 
     // 3. AVX2 WAF + Anti-Smuggling Defense
-    let r_sqli = http_request(edge, "GET", "/u?id=1%20UNION%20SELECT%201", &[("X-Aegis-Client-IP", "198.51.100.1")], &[]).unwrap();
+    let r_sqli = http_request(edge, "GET", "/u?id=1%20UNION%20SELECT%201", &[], &[]).unwrap();
     assert_eq!(r_sqli.status, 403);
     let r_smug = send_raw_http(
         edge,
@@ -102,12 +111,12 @@ fn run_smoke_test(cluster: &AegisCluster, dash_addr: SocketAddr) {
     assert_eq!(r_smug.status, 400);
     println!("  [PASS] AVX2 WAF SQLi Block (403) + Anti-Smuggling Reject (400)");
 
-    // 4. Authenticated Wegman-Carter M127 Global Cache Purge
+    // 4. Encrypted + Authenticated AGP2 (AVX2 ChaCha20 + M127) Global Cache Purge
     cluster.broadcast_gossip(GossipOp::PurgeTag("catalog".into()));
     thread::sleep(Duration::from_millis(80));
     let r3 = http_request(edge, "GET", "/api/catalog", &[("X-Flow-Key", "smoke-1")], &[]).unwrap();
     assert_eq!(r3.header("x-aegis-cache"), Some("MISS"));
-    println!("  [PASS] Wegman-Carter M127 Authenticated Global Purge (HIT -> MISS)");
+    println!("  [PASS] AGP2 Encrypted+Authenticated M127 Global Purge (HIT -> MISS)");
 
     // 5. Live UDP DNS + DoH + Ed25519 DNSSEC RRSIG Verification
     let q = build_query(0xCAFE, "app.aegis.local", QTYPE_A, true);
@@ -134,9 +143,14 @@ fn run_smoke_test(cluster: &AegisCluster, dash_addr: SocketAddr) {
     cluster.set_pop_healthy("iad-01", true);
     println!("  [PASS] Maglev Anycast PoP Failover (iad-01 drained -> rerouted seamlessly)");
 
-    // 7. Embedded NOC Dashboard API Check
-    let rd = http_request(dash_addr, "GET", "/api/status", &[], &[]).unwrap();
-    assert_eq!(rd.status, 200);
-    assert!(rd.body_text().contains("asm_backend"));
-    println!("  [PASS] Embedded Local NOC Dashboard & REST API (200 OK)");
+    // 7. Hardened NOC Dashboard CSRF/Auth + Embedded Baroque Livery Check
+    let r_csrf = http_request(dash_addr, "GET", "/api/purge", &[], &[]).unwrap();
+    assert_eq!(r_csrf.status, 405);
+    let r_unauth = http_request(dash_addr, "POST", "/api/purge", &[], &[]).unwrap();
+    assert_eq!(r_unauth.status, 401);
+    let r_auth = http_request(dash_addr, "POST", "/api/purge", &[("X-Aegis-Admin-Token", admin_token)], &[]).unwrap();
+    assert_eq!(r_auth.status, 200);
+    let r_liv = http_request(dash_addr, "GET", "/assets/livery.jpg", &[], &[]).unwrap();
+    assert_eq!(r_liv.status, 200);
+    println!("  [PASS] Hardened NOC Control Plane (CSRF 405 / Unauth 401 / Auth 200) + Livery");
 }

@@ -1,10 +1,11 @@
-//! `aegis-ctl`: Local CLI control-plane client for a running `aegis-cluster`.
+//! `aegis-ctl`: Authenticated CLI control-plane client for a running `aegis-cluster`.
 //!
-//! Examples:
+//! Set `AEGIS_ADMIN_TOKEN=<token>` (printed when `aegis-cluster` starts) for mutating commands:
 //!   aegis-ctl status
 //!   aegis-ctl purge-all
 //!   aegis-ctl purge-tag catalog
 //!   aegis-ctl kv-put canary:target v2
+//!   aegis-ctl pop-toggle iad-01 false
 //!   aegis-ctl dns-query app.aegis.local
 
 #![forbid(unsafe_code)]
@@ -26,47 +27,42 @@ fn main() {
         .unwrap_or_else(|_| "127.0.0.1:5353".into())
         .parse()
         .expect("invalid AEGIS_DNS");
+    let token = std::env::var("AEGIS_ADMIN_TOKEN").unwrap_or_default();
+
+    let auth_post = |path: &str| {
+        if token.is_empty() {
+            eprintln!("Warning: AEGIS_ADMIN_TOKEN is not set (mutating POST commands require it).");
+        }
+        let r = http_request(
+            dash_addr,
+            "POST",
+            path,
+            &[("X-Aegis-Admin-Token", &token)],
+            &[],
+        )
+        .expect("connect dash");
+        println!("HTTP {} -> {}", r.status, r.body_text());
+    };
 
     match cmd {
         "status" => {
             let r = http_request(dash_addr, "GET", "/api/status", &[], &[]).expect("connect dash");
             println!("{}", r.body_text());
         }
-        "purge-all" => {
-            let r = http_request(dash_addr, "GET", "/api/purge", &[], &[]).expect("connect dash");
-            println!("{}", r.body_text());
-        }
+        "purge-all" => auth_post("/api/purge"),
         "purge-tag" => {
             let tag = args.get(2).expect("usage: aegis-ctl purge-tag <tag>");
-            let r = http_request(dash_addr, "GET", &format!("/api/purge?tag={tag}"), &[], &[])
-                .expect("connect dash");
-            println!("{}", r.body_text());
+            auth_post(&format!("/api/purge?tag={tag}"));
         }
         "kv-put" => {
             let k = args.get(2).expect("usage: aegis-ctl kv-put <key> <val>");
             let v = args.get(3).expect("usage: aegis-ctl kv-put <key> <val>");
-            let r = http_request(
-                dash_addr,
-                "GET",
-                &format!("/api/kv?key={k}&val={v}"),
-                &[],
-                &[],
-            )
-            .expect("connect dash");
-            println!("{}", r.body_text());
+            auth_post(&format!("/api/kv?key={k}&val={v}"));
         }
         "pop-toggle" => {
             let id = args.get(2).expect("usage: aegis-ctl pop-toggle <pop_id> <true|false>");
             let healthy = args.get(3).expect("usage: aegis-ctl pop-toggle <pop_id> <true|false>");
-            let r = http_request(
-                dash_addr,
-                "GET",
-                &format!("/api/toggle-pop?id={id}&healthy={healthy}"),
-                &[],
-                &[],
-            )
-            .expect("connect dash");
-            println!("{}", r.body_text());
+            auth_post(&format!("/api/toggle-pop?id={id}&healthy={healthy}"));
         }
         "dns-query" => {
             let host = args.get(2).map(|s| s.as_str()).unwrap_or("app.aegis.local");
@@ -97,10 +93,10 @@ fn main() {
         _ => {
             println!("aegis-ctl — Control CLI for RedeemedAegis: future-proof infrastructure");
             println!("  aegis-ctl status");
-            println!("  aegis-ctl purge-all");
-            println!("  aegis-ctl purge-tag <tag>");
-            println!("  aegis-ctl kv-put <key> <val>");
-            println!("  aegis-ctl pop-toggle <iad-01|lhr-01|nrt-01> <true|false>");
+            println!("  AEGIS_ADMIN_TOKEN=<tok> aegis-ctl purge-all");
+            println!("  AEGIS_ADMIN_TOKEN=<tok> aegis-ctl purge-tag <tag>");
+            println!("  AEGIS_ADMIN_TOKEN=<tok> aegis-ctl kv-put <key> <val>");
+            println!("  AEGIS_ADMIN_TOKEN=<tok> aegis-ctl pop-toggle <iad-01|lhr-01|nrt-01> <true|false>");
             println!("  aegis-ctl dns-query <host>");
         }
     }

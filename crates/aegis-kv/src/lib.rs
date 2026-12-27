@@ -20,10 +20,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use aegis_asm::{crc32c, fnv1a_64};
+use aegis_asm::{crc32c, fnv1a_64, secure_zero};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+use hkdf::Hkdf;
+use rand::RngCore;
+use sha2::Sha256;
 
 const KV_SHARDS: usize = 64;
 const SNAPSHOT_MAGIC: &[u8; 4] = b"AKV1";
+const ENCRYPTED_SNAPSHOT_MAGIC: &[u8; 4] = b"AKV2";
 
 pub fn now_unix_ms() -> u64 {
     SystemTime::now()
@@ -49,6 +55,12 @@ struct KvSlot {
     version: u64,
     expires_at_ms: Option<u64>,
     tombstone: bool,
+}
+
+impl Drop for KvSlot {
+    fn drop(&mut self) {
+        secure_zero(&mut self.value);
+    }
 }
 
 #[repr(align(64))]
@@ -201,6 +213,7 @@ impl EdgeKvStore {
         if let Some(slot) = map.get_mut(key) {
             if !slot.tombstone {
                 slot.tombstone = true;
+                secure_zero(&mut slot.value);
                 slot.value.clear();
                 slot.version += 1;
                 return true;
@@ -327,6 +340,78 @@ impl EdgeKvStore {
         Ok(count)
     }
 
+    /// Serialize all live keys into an **AKV2 AEAD Encrypted-at-Rest Snapshot**
+    /// (`ChaCha20-Poly1305` + random 16B salt + random 12B nonce + HKDF-SHA256).
+    /// Zero plaintext secrets appear on disk; any tampering or wrong master key
+    /// fails AEAD authentication before mutating live memory.
+    pub fn snapshot_encrypted(&self, master_key: &[u8; 32]) -> Vec<u8> {
+        let mut pt = self.snapshot_bytes();
+        let mut salt = [0u8; 16];
+        let mut nonce_bytes = [0u8; 12];
+        rand::thread_rng().fill_bytes(&mut salt);
+        rand::thread_rng().fill_bytes(&mut nonce_bytes);
+
+        let hk = Hkdf::<Sha256>::new(Some(&salt), master_key);
+        let mut enc_key = [0u8; 32];
+        hk.expand(b"aegis-kv-at-rest-v2", &mut enc_key)
+            .expect("hkdf kv");
+
+        let mut hdr = Vec::with_capacity(32);
+        hdr.extend_from_slice(ENCRYPTED_SNAPSHOT_MAGIC);
+        hdr.extend_from_slice(&salt);
+        hdr.extend_from_slice(&nonce_bytes);
+
+        let cipher = ChaCha20Poly1305::new((&enc_key).into());
+        let ct = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce_bytes),
+                Payload {
+                    msg: &pt,
+                    aad: &hdr,
+                },
+            )
+            .expect("kv aead seal");
+        secure_zero(&mut pt);
+        secure_zero(&mut enc_key);
+
+        let mut out = hdr;
+        out.extend_from_slice(&ct);
+        out
+    }
+
+    /// Decrypt and authenticate an **AKV2** encrypted-at-rest snapshot.
+    pub fn restore_encrypted(
+        &self,
+        master_key: &[u8; 32],
+        data: &[u8],
+    ) -> Result<usize, &'static str> {
+        if data.len() < 32 + 16 || &data[..4] != ENCRYPTED_SNAPSHOT_MAGIC {
+            return Err("invalid AKV2 encrypted snapshot header");
+        }
+        let hdr = &data[..32];
+        let salt = &data[4..20];
+        let nonce_bytes = &data[20..32];
+
+        let hk = Hkdf::<Sha256>::new(Some(salt), master_key);
+        let mut enc_key = [0u8; 32];
+        hk.expand(b"aegis-kv-at-rest-v2", &mut enc_key)
+            .expect("hkdf kv");
+
+        let cipher = ChaCha20Poly1305::new((&enc_key).into());
+        let res = cipher.decrypt(
+            Nonce::from_slice(nonce_bytes),
+            Payload {
+                msg: &data[32..],
+                aad: hdr,
+            },
+        );
+        secure_zero(&mut enc_key);
+        let mut pt = res.map_err(|_| "AKV2 AEAD authentication failed (tampered or wrong key)")?;
+        let count = self.restore_bytes(&pt);
+        secure_zero(&mut pt);
+        count
+    }
+
     pub fn stats(&self) -> KvStatsSnapshot {
         let now_ms = now_unix_ms();
         let mut live_keys = 0usize;
@@ -368,6 +453,12 @@ pub struct CachedResponse {
     pub fresh_until_ms: u64,
     pub stale_until_ms: u64,
     pub url_path: String,
+}
+
+impl Drop for CachedResponse {
+    fn drop(&mut self) {
+        secure_zero(&mut self.body);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -624,7 +715,13 @@ impl EdgeCache {
                 ),
                 url_path: url_path.to_string(),
             };
-            let should_store = status == 200 && policy.cacheable;
+            // Hard Web Cache Deception & credential-leak guard: NEVER store a
+            // response carrying `Set-Cookie` in a shared edge cache!
+            let has_set_cookie = resp
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("set-cookie"));
+            let should_store = status == 200 && policy.cacheable && !has_set_cookie;
             (resp, should_store)
         });
 
@@ -801,7 +898,7 @@ mod tests {
         assert_eq!(coalesced_cnt, 11);
 
         // ETag 304 check
-        let etag = cache.lookup(&key, None).unwrap().0.etag;
+        let etag = cache.lookup(&key, None).unwrap().0.etag.clone();
         let (_, st304) = cache.lookup(&key, Some(&etag)).unwrap();
         assert_eq!(st304, CacheStatus::NotModified304);
 

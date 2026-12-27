@@ -503,6 +503,7 @@ unsafe fn wc_mac_m127_blocks_asm(ptr: *const u8, blocks: usize, r0: u64, r1: u64
 pub fn wc_mac_m127(key_r: &[u8; 16], pad: &[u8; 16], msg: &[u8]) -> [u8; 16] {
     let r = u128::from_le_bytes(*key_r) & M127;
     let mut acc: u128 = 0;
+    #[allow(unused_mut)]
     let mut offset = 0usize;
 
     #[cfg(all(feature = "asm-accel", target_arch = "x86_64"))]

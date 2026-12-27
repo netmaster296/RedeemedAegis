@@ -28,7 +28,10 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use aegis_asm::{crc32c, ct_eq_16, fnv1a_64, secure_zero, wc_mac_m127};
+pub mod newnet_core;
+pub use newnet_core::{compute_node_id, IdentityDirectory, IdentityRecord, NewnetIdentity, NewnetLegacyBridge};
+
+use aegis_asm::{chacha20_xor, crc32c, ct_eq_16, fnv1a_64, secure_zero, wc_mac_m127};
 use aegis_ddos::{CookieEngine, MIN_INIT_PACKET_LEN};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
@@ -208,7 +211,7 @@ impl CircuitBreaker {
 // 3. Wegman-Carter M127 Authenticated Inter-PoP Control-Plane Gossip
 // =========================================================================
 
-const GOSSIP_MAGIC: &[u8; 4] = b"AGP1";
+const GOSSIP_MAGIC: &[u8; 4] = b"AGP2";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GossipOp {
@@ -228,6 +231,15 @@ pub struct GossipMessage {
     pub op: GossipOp,
 }
 
+/// Encrypted & Authenticated Inter-PoP Control-Plane Gossip (`AGP2`, Encrypt-then-MAC).
+///
+/// - Confidentiality: Encrypts gossip op payloads (`KvPut` secrets, private URLs)
+///   using hand-written **AVX2 `aegis_asm::chacha20_xor`** with a per-`(sender, seq)`
+///   HKDF-SHA256 derived 256-bit key & 96-bit nonce.
+/// - Integrity & Authenticity: Signs header + ciphertext with hand-written
+///   register-resident x86_64 ASM **Wegman-Carter $\mathbb{F}_{2^{127}-1}$ MAC**
+///   (`wc_mac_m127`), verified in constant time (`ct_eq_16`) with strict per-sender
+///   monotonic sequence anti-replay.
 pub struct GossipAuth {
     secret: [u8; 32],
     last_seq_by_sender: Mutex<HashMap<String, u64>>,
@@ -251,11 +263,27 @@ impl GossipAuth {
         }
     }
 
-    fn compute_mac(&self, sender: &str, seq: u64, payload: &[u8]) -> [u8; 16] {
+    fn derive_stream_key_nonce(&self, sender: &str, seq: u64) -> ([u8; 32], [u8; 12]) {
+        let mut salt = Vec::with_capacity(sender.len() + 8);
+        salt.extend_from_slice(sender.as_bytes());
+        salt.extend_from_slice(&seq.to_le_bytes());
+        let hk = Hkdf::<Sha256>::new(Some(&salt), &self.secret);
+        let mut okm = [0u8; 44];
+        hk.expand(b"aegis-agp2-chacha20-enc", &mut okm)
+            .expect("hkdf agp2");
+        let mut key = [0u8; 32];
+        let mut nonce = [0u8; 12];
+        key.copy_from_slice(&okm[..32]);
+        nonce.copy_from_slice(&okm[32..44]);
+        secure_zero(&mut okm);
+        (key, nonce)
+    }
+
+    fn compute_mac(&self, sender: &str, seq: u64, auth_data: &[u8]) -> [u8; 16] {
         // Per-(sender, seq) one-time pad derived via HMAC-SHA256, combined with
-        // hand-written x86_64 ASM Wegman-Carter M127 universal hash!
+        // register-resident x86_64 ASM Wegman-Carter M127 universal hash!
         let mut mac = <HmacSha256 as Mac>::new_from_slice(&self.secret[..16]).expect("hmac");
-        mac.update(b"aegis-gossip-pad-v1");
+        mac.update(b"aegis-gossip-pad-v2");
         mac.update(sender.as_bytes());
         mac.update(&seq.to_le_bytes());
         let digest = mac.finalize().into_bytes();
@@ -264,57 +292,67 @@ impl GossipAuth {
 
         let mut key_r = [0u8; 16];
         key_r.copy_from_slice(&self.secret[16..32]);
-        wc_mac_m127(&key_r, &pad, payload)
+        wc_mac_m127(&key_r, &pad, auth_data)
     }
 
     pub fn sign(&self, msg: &GossipMessage) -> Vec<u8> {
-        let mut body = Vec::with_capacity(96);
-        body.extend_from_slice(GOSSIP_MAGIC);
-        body.extend_from_slice(&(msg.sender_id.len() as u16).to_le_bytes());
-        body.extend_from_slice(msg.sender_id.as_bytes());
-        body.extend_from_slice(&msg.seq.to_le_bytes());
-        body.extend_from_slice(&msg.timestamp_ms.to_le_bytes());
+        let mut header = Vec::with_capacity(64);
+        header.extend_from_slice(GOSSIP_MAGIC);
+        header.extend_from_slice(&(msg.sender_id.len() as u16).to_le_bytes());
+        header.extend_from_slice(msg.sender_id.as_bytes());
+        header.extend_from_slice(&msg.seq.to_le_bytes());
+        header.extend_from_slice(&msg.timestamp_ms.to_le_bytes());
+
+        let mut op_plain = Vec::with_capacity(64);
         match &msg.op {
             GossipOp::PurgeUrl(u) => {
-                body.push(1);
-                body.extend_from_slice(&(u.len() as u32).to_le_bytes());
-                body.extend_from_slice(u.as_bytes());
+                op_plain.push(1);
+                op_plain.extend_from_slice(&(u.len() as u32).to_le_bytes());
+                op_plain.extend_from_slice(u.as_bytes());
             }
             GossipOp::PurgePrefix(p) => {
-                body.push(2);
-                body.extend_from_slice(&(p.len() as u32).to_le_bytes());
-                body.extend_from_slice(p.as_bytes());
+                op_plain.push(2);
+                op_plain.extend_from_slice(&(p.len() as u32).to_le_bytes());
+                op_plain.extend_from_slice(p.as_bytes());
             }
             GossipOp::PurgeTag(t) => {
-                body.push(3);
-                body.extend_from_slice(&(t.len() as u32).to_le_bytes());
-                body.extend_from_slice(t.as_bytes());
+                op_plain.push(3);
+                op_plain.extend_from_slice(&(t.len() as u32).to_le_bytes());
+                op_plain.extend_from_slice(t.as_bytes());
             }
             GossipOp::PurgeAll => {
-                body.push(4);
+                op_plain.push(4);
             }
             GossipOp::SetWafMode(m) => {
-                body.push(5);
-                body.extend_from_slice(&(m.len() as u32).to_le_bytes());
-                body.extend_from_slice(m.as_bytes());
+                op_plain.push(5);
+                op_plain.extend_from_slice(&(m.len() as u32).to_le_bytes());
+                op_plain.extend_from_slice(m.as_bytes());
             }
             GossipOp::KvPut { key, value } => {
-                body.push(6);
-                body.extend_from_slice(&(key.len() as u32).to_le_bytes());
-                body.extend_from_slice(key.as_bytes());
-                body.extend_from_slice(&(value.len() as u32).to_le_bytes());
-                body.extend_from_slice(value);
+                op_plain.push(6);
+                op_plain.extend_from_slice(&(key.len() as u32).to_le_bytes());
+                op_plain.extend_from_slice(key.as_bytes());
+                op_plain.extend_from_slice(&(value.len() as u32).to_le_bytes());
+                op_plain.extend_from_slice(value);
             }
         }
-        let tag = self.compute_mac(&msg.sender_id, msg.seq, &body);
-        body.extend_from_slice(&tag);
-        body
+
+        // Encrypt op payload with AVX2 ChaCha20 before authenticating (Encrypt-then-MAC)
+        let (mut enc_key, nonce) = self.derive_stream_key_nonce(&msg.sender_id, msg.seq);
+        chacha20_xor(&enc_key, 1, &nonce, &mut op_plain);
+        secure_zero(&mut enc_key);
+
+        let mut frame = header;
+        frame.extend_from_slice(&op_plain);
+        let tag = self.compute_mac(&msg.sender_id, msg.seq, &frame);
+        frame.extend_from_slice(&tag);
+        frame
     }
 
     pub fn verify_and_decode(&self, packet: &[u8]) -> Result<GossipMessage, &'static str> {
         if packet.len() < 4 + 2 + 8 + 8 + 1 + 16 || &packet[..4] != GOSSIP_MAGIC {
             self.rejected.fetch_add(1, Ordering::Relaxed);
-            return Err("invalid gossip header");
+            return Err("invalid AGP2 gossip header");
         }
         let body = &packet[..packet.len() - 16];
         let mut got_tag = [0u8; 16];
@@ -336,13 +374,14 @@ impl GossipAuth {
         let timestamp_ms = u64::from_le_bytes(body[pos..pos + 8].try_into().unwrap());
         pos += 8;
 
+        // 1) Verify Wegman-Carter M127 MAC BEFORE decrypting (Encrypt-then-MAC!)
         let expected = self.compute_mac(&sender_id, seq, body);
         if !ct_eq_16(&got_tag, &expected) {
             self.rejected.fetch_add(1, Ordering::Relaxed);
             return Err("Wegman-Carter M127 MAC verification failed");
         }
 
-        // Strict monotonic sequence anti-replay per sender
+        // 2) Strict monotonic sequence anti-replay per sender
         {
             let mut map = self.last_seq_by_sender.lock().unwrap();
             let last = map.entry(sender_id.clone()).or_insert(0);
@@ -353,44 +392,55 @@ impl GossipAuth {
             *last = seq;
         }
 
-        let op_code = body[pos];
-        pos += 1;
+        // 3) Decrypt verified op ciphertext via AVX2 ChaCha20
+        let mut plain = body[pos..].to_vec();
+        let (mut enc_key, nonce) = self.derive_stream_key_nonce(&sender_id, seq);
+        chacha20_xor(&enc_key, 1, &nonce, &mut plain);
+        secure_zero(&mut enc_key);
+
+        let mut ppos = 0usize;
+        let op_code = plain[ppos];
+        ppos += 1;
         let read_str = |p: &mut usize| -> Result<String, &'static str> {
-            if *p + 4 > body.len() {
+            if *p + 4 > plain.len() {
                 return Err("truncated op len");
             }
-            let n = u32::from_le_bytes(body[*p..*p + 4].try_into().unwrap()) as usize;
+            let n = u32::from_le_bytes(plain[*p..*p + 4].try_into().unwrap()) as usize;
             *p += 4;
-            if *p + n > body.len() {
+            if *p + n > plain.len() {
                 return Err("truncated op bytes");
             }
-            let s = std::str::from_utf8(&body[*p..*p + n])
+            let s = std::str::from_utf8(&plain[*p..*p + n])
                 .map_err(|_| "bad utf8 op")?
                 .to_string();
             *p += n;
             Ok(s)
         };
         let op = match op_code {
-            1 => GossipOp::PurgeUrl(read_str(&mut pos)?),
-            2 => GossipOp::PurgePrefix(read_str(&mut pos)?),
-            3 => GossipOp::PurgeTag(read_str(&mut pos)?),
+            1 => GossipOp::PurgeUrl(read_str(&mut ppos)?),
+            2 => GossipOp::PurgePrefix(read_str(&mut ppos)?),
+            3 => GossipOp::PurgeTag(read_str(&mut ppos)?),
             4 => GossipOp::PurgeAll,
-            5 => GossipOp::SetWafMode(read_str(&mut pos)?),
+            5 => GossipOp::SetWafMode(read_str(&mut ppos)?),
             6 => {
-                let key = read_str(&mut pos)?;
-                if pos + 4 > body.len() {
+                let key = read_str(&mut ppos)?;
+                if ppos + 4 > plain.len() {
                     return Err("truncated kv val len");
                 }
-                let vlen = u32::from_le_bytes(body[pos..pos + 4].try_into().unwrap()) as usize;
-                pos += 4;
-                if pos + vlen > body.len() {
+                let vlen = u32::from_le_bytes(plain[ppos..ppos + 4].try_into().unwrap()) as usize;
+                ppos += 4;
+                if ppos + vlen > plain.len() {
                     return Err("truncated kv val");
                 }
-                let value = body[pos..pos + vlen].to_vec();
+                let value = plain[ppos..ppos + vlen].to_vec();
                 GossipOp::KvPut { key, value }
             }
-            _ => return Err("unknown gossip op"),
+            _ => {
+                secure_zero(&mut plain);
+                return Err("unknown gossip op");
+            }
         };
+        secure_zero(&mut plain);
 
         self.verified_ok.fetch_add(1, Ordering::Relaxed);
         Ok(GossipMessage {
@@ -449,70 +499,197 @@ impl TunnelKeypair {
         public.copy_from_slice(&kp.public);
         Self { private, public }
     }
+
+    /// Derive the Noise_IK X25519 keypair directly from a certified `newnet::identity::Identity`,
+    /// binding tunnel sessions to the node's permanent Ed25519-certified `NodeId`!
+    pub fn from_newnet_identity(id: &NewnetIdentity) -> Self {
+        Self {
+            private: id.x25519_priv(),
+            public: id.x25519_pub(),
+        }
+    }
 }
 
-/// Forward-secret hybrid PQ-PSK key ratchet: mixes Noise split key + 32B PQ-PSK
-/// via HKDF-SHA256 and derives epoch-isolated ChaCha20-Poly1305 keys every
-/// `KEY_ROTATION_PACKETS`, wiping retired key material via `secure_zero`.
+/// RFC 6479 256-bit sliding anti-replay window for UDP datagrams.
+#[derive(Clone, Debug)]
+pub struct ReplayWindow256 {
+    initialized: bool,
+    highest: u64,
+    bitmap: [u64; 4], // 256-bit sliding window covering [highest - 255 .. highest]
+}
+
+impl Default for ReplayWindow256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ReplayWindow256 {
+    pub fn new() -> Self {
+        Self {
+            initialized: false,
+            highest: 0,
+            bitmap: [0u64; 4],
+        }
+    }
+
+    /// Check whether `seq` is fresh without mutating state (call before AEAD open
+    /// so unauthenticated garbage cannot advance the window!).
+    pub fn check_fresh(&self, seq: u64) -> bool {
+        if !self.initialized {
+            return true;
+        }
+        if seq > self.highest {
+            return true;
+        }
+        let diff = self.highest - seq;
+        if diff >= 256 {
+            return false;
+        }
+        let word = (diff >> 6) as usize;
+        let bit = diff & 63;
+        ((self.bitmap[word] >> bit) & 1) == 0
+    }
+
+    /// Mark `seq` as accepted AFTER AEAD tag verification succeeds!
+    pub fn mark_accepted(&mut self, seq: u64) {
+        if !self.initialized {
+            self.initialized = true;
+            self.highest = seq;
+            self.bitmap = [1, 0, 0, 0];
+            return;
+        }
+        if seq > self.highest {
+            let shift = (seq - self.highest) as usize;
+            if shift >= 256 {
+                self.bitmap = [1, 0, 0, 0];
+            } else {
+                let word_shift = shift >> 6;
+                let bit_shift = shift & 63;
+                let mut next = [0u64; 4];
+                for i in 0..4 {
+                    if i + word_shift < 4 {
+                        next[i + word_shift] |= self.bitmap[i] << bit_shift;
+                        if bit_shift > 0 && i + word_shift + 1 < 4 {
+                            next[i + word_shift + 1] |= self.bitmap[i] >> (64 - bit_shift);
+                        }
+                    }
+                }
+                next[0] |= 1;
+                self.bitmap = next;
+            }
+            self.highest = seq;
+        } else {
+            let diff = self.highest - seq;
+            if diff < 256 {
+                let word = (diff >> 6) as usize;
+                let bit = diff & 63;
+                self.bitmap[word] |= 1u64 << bit;
+            }
+        }
+    }
+}
+
+/// True forward-secret one-way symmetric KDF chain ratchet (NO static `root_key`
+/// retained in memory!).
+///
+/// Each epoch step derives `(next_chain_key, epoch_msg_key) = HKDF(chain_key, "step")`
+/// and immediately scrubs the retired `chain_key` and prior epoch key with
+/// `aegis_asm::secure_zero` (`rep stosb`). Even a full live RAM compromise at epoch N
+/// cannot recover keys for epochs `< N - 1`!
 struct HybridRatchetKey {
-    root_key: [u8; 32],
+    chain_key: [u8; 32],
     cur_epoch: u64,
     epoch_key: [u8; 32],
+    /// Single bounded grace key for immediately preceding epoch (handles in-flight
+    /// UDP reordering across an epoch boundary; wiped on the next ratchet step).
+    prev_epoch_key: Option<(u64, [u8; 32])>,
 }
 
 impl Drop for HybridRatchetKey {
     fn drop(&mut self) {
-        secure_zero(&mut self.root_key);
+        secure_zero(&mut self.chain_key);
         secure_zero(&mut self.epoch_key);
+        if let Some((_, ref mut k)) = self.prev_epoch_key {
+            secure_zero(k);
+        }
     }
 }
 
 impl HybridRatchetKey {
     fn new(noise_key: &[u8], pq_psk: &[u8; 32], label: &[u8]) -> Self {
         let hk = Hkdf::<Sha256>::new(Some(pq_psk), noise_key);
-        let mut root_key = [0u8; 32];
-        hk.expand(label, &mut root_key).expect("hkdf root");
-        let epoch_key = Self::derive_epoch(&root_key, 0);
+        let mut init_chain = [0u8; 32];
+        hk.expand(label, &mut init_chain).expect("hkdf chain init");
+        let (next_chain, epoch0) = Self::kdf_step(&init_chain, 0);
+        secure_zero(&mut init_chain);
         Self {
-            root_key,
+            chain_key: next_chain,
             cur_epoch: 0,
-            epoch_key,
+            epoch_key: epoch0,
+            prev_epoch_key: None,
         }
     }
 
-    fn derive_epoch(root: &[u8; 32], epoch: u64) -> [u8; 32] {
-        let hk = Hkdf::<Sha256>::new(Some(&epoch.to_le_bytes()), root);
-        let mut out = [0u8; 32];
-        hk.expand(b"aegis-pq-ratchet-epoch", &mut out)
-            .expect("hkdf epoch");
-        out
+    fn kdf_step(chain: &[u8; 32], epoch: u64) -> ([u8; 32], [u8; 32]) {
+        let hk = Hkdf::<Sha256>::new(Some(&epoch.to_le_bytes()), chain);
+        let mut okm = [0u8; 64];
+        hk.expand(b"aegis-pq-forward-ratchet-v2", &mut okm)
+            .expect("hkdf ratchet step");
+        let mut next_chain = [0u8; 32];
+        let mut msg_key = [0u8; 32];
+        next_chain.copy_from_slice(&okm[..32]);
+        msg_key.copy_from_slice(&okm[32..64]);
+        secure_zero(&mut okm);
+        (next_chain, msg_key)
     }
 
-    fn key_for_epoch(&mut self, epoch: u64) -> ([u8; 32], bool) {
+    fn key_for_epoch(&mut self, epoch: u64) -> Result<([u8; 32], bool), &'static str> {
         if epoch == self.cur_epoch {
-            return (self.epoch_key, false);
+            return Ok((self.epoch_key, false));
         }
         if epoch > self.cur_epoch {
-            let next = Self::derive_epoch(&self.root_key, epoch);
-            secure_zero(&mut self.epoch_key);
-            self.epoch_key = next;
-            self.cur_epoch = epoch;
-            return (self.epoch_key, true);
+            let steps = epoch - self.cur_epoch;
+            if steps > 64 {
+                return Err("epoch jump exceeds forward-ratchet bound");
+            }
+            for _ in 0..steps {
+                let next_ep = self.cur_epoch + 1;
+                let (next_chain, next_msg) = Self::kdf_step(&self.chain_key, next_ep);
+                // Scrub retired chain key & older-than-prev grace key immediately!
+                secure_zero(&mut self.chain_key);
+                if let Some((_, ref mut old_prev)) = self.prev_epoch_key {
+                    secure_zero(old_prev);
+                }
+                self.prev_epoch_key = Some((self.cur_epoch, self.epoch_key));
+                self.chain_key = next_chain;
+                self.epoch_key = next_msg;
+                self.cur_epoch = next_ep;
+            }
+            return Ok((self.epoch_key, true));
         }
-        // Out-of-order packet from immediately preceding epoch
-        (Self::derive_epoch(&self.root_key, epoch), false)
+        // Only the immediately preceding epoch grace key is kept; older epochs are
+        // permanently unrecoverable (true forward secrecy!).
+        if let Some((pe, pk)) = self.prev_epoch_key {
+            if pe == epoch {
+                return Ok((pk, false));
+            }
+        }
+        Err("expired epoch key erased by forward-secret ratchet")
     }
 }
 
-struct TunnelCipher {
+pub struct TunnelCipher {
     tx: HybridRatchetKey,
     rx: HybridRatchetKey,
     tx_counter: u64,
+    rx_replay: ReplayWindow256,
     key_rotations: u64,
+    replays_rejected: u64,
 }
 
 impl TunnelCipher {
-    fn new(tx_raw: &[u8], rx_raw: &[u8], pq_psk: &[u8; 32], is_initiator: bool) -> Self {
+    pub fn new(tx_raw: &[u8], rx_raw: &[u8], pq_psk: &[u8; 32], is_initiator: bool) -> Self {
         let (tx_lbl, rx_lbl) = if is_initiator {
             (b"aegis-i2r".as_slice(), b"aegis-r2i".as_slice())
         } else {
@@ -522,15 +699,25 @@ impl TunnelCipher {
             tx: HybridRatchetKey::new(tx_raw, pq_psk, tx_lbl),
             rx: HybridRatchetKey::new(rx_raw, pq_psk, rx_lbl),
             tx_counter: 0,
+            rx_replay: ReplayWindow256::new(),
             key_rotations: 0,
+            replays_rejected: 0,
         }
     }
 
-    fn seal(&mut self, sid: u32, ptype: u8, plaintext: &[u8]) -> Vec<u8> {
+    pub fn current_tx_epoch(&self) -> u64 {
+        self.tx.cur_epoch
+    }
+
+    pub fn replays_rejected(&self) -> u64 {
+        self.replays_rejected
+    }
+
+    pub fn seal(&mut self, sid: u32, ptype: u8, plaintext: &[u8]) -> Vec<u8> {
         let ctr = self.tx_counter;
         self.tx_counter += 1;
         let epoch = ctr / KEY_ROTATION_PACKETS;
-        let (key, rotated) = self.tx.key_for_epoch(epoch);
+        let (key, rotated) = self.tx.key_for_epoch(epoch).expect("tx epoch forward");
         if rotated {
             self.key_rotations += 1;
         }
@@ -559,15 +746,22 @@ impl TunnelCipher {
         out
     }
 
-    fn open(&mut self, packet: &[u8]) -> Result<(u8, u32, u64, Vec<u8>), &'static str> {
+    pub fn open(&mut self, packet: &[u8]) -> Result<(u8, u32, u64, Vec<u8>), &'static str> {
         if packet.len() < 17 + 16 || &packet[..4] != TUNNEL_MAGIC {
             return Err("short or bad magic");
         }
         let ptype = packet[4];
         let sid = u32::from_le_bytes(packet[5..9].try_into().unwrap());
         let ctr = u64::from_le_bytes(packet[9..17].try_into().unwrap());
+
+        // 1) Check RFC 6479 256-bit anti-replay window BEFORE decryption!
+        if !self.rx_replay.check_fresh(ctr) {
+            self.replays_rejected += 1;
+            return Err("replayed AGT2 packet rejected by 256-bit anti-replay window");
+        }
+
         let epoch = ctr / KEY_ROTATION_PACKETS;
-        let (key, rotated) = self.rx.key_for_epoch(epoch);
+        let (key, rotated) = self.rx.key_for_epoch(epoch)?;
         if rotated {
             self.key_rotations += 1;
         }
@@ -585,6 +779,9 @@ impl TunnelCipher {
                 },
             )
             .map_err(|_| "AEAD tag verification failed")?;
+
+        // 2) Only advance replay window AFTER AEAD authentication succeeds!
+        self.rx_replay.mark_accepted(ctr);
         Ok((ptype, sid, ctr, pt))
     }
 }
@@ -753,9 +950,12 @@ fn decode_resp(b: &[u8]) -> Result<TunnelHttpResponse, &'static str> {
     })
 }
 
-/// Simple fragmenter/reassembler for payloads larger than 1 UDP datagram.
+const MAX_INFLIGHT_REASM: usize = 64;
+const REASM_TTL: Duration = Duration::from_secs(5);
+
+/// Bounded TTL fragmenter/reassembler preventing incomplete-datagram OOM DoS.
 struct Reassembler {
-    parts: HashMap<u64, (u16, Vec<Option<Vec<u8>>>)>,
+    parts: HashMap<u64, (Instant, u16, Vec<Option<Vec<u8>>>)>,
 }
 
 impl Reassembler {
@@ -778,19 +978,27 @@ impl Reassembler {
         if total == 1 {
             return Some(frame[12..].to_vec());
         }
+        let now = Instant::now();
+        // Evict stale incomplete fragments and enforce hard cap
+        if self.parts.len() >= MAX_INFLIGHT_REASM && !self.parts.contains_key(&msg_id) {
+            self.parts.retain(|_, (ts, _, _)| now.duration_since(*ts) < REASM_TTL);
+            if self.parts.len() >= MAX_INFLIGHT_REASM {
+                return None;
+            }
+        }
         let entry = self
             .parts
             .entry(msg_id)
-            .or_insert_with(|| (0, vec![None; total]));
-        if entry.1.len() != total {
+            .or_insert_with(|| (now, 0, vec![None; total]));
+        if entry.2.len() != total {
             return None;
         }
-        if entry.1[idx].is_none() {
-            entry.1[idx] = Some(frame[12..].to_vec());
-            entry.0 += 1;
+        if entry.2[idx].is_none() {
+            entry.2[idx] = Some(frame[12..].to_vec());
+            entry.1 += 1;
         }
-        if entry.0 as usize == total {
-            let (_, chunks) = self.parts.remove(&msg_id).unwrap();
+        if entry.1 as usize == total {
+            let (_, _, chunks) = self.parts.remove(&msg_id).unwrap();
             let mut full = Vec::new();
             for c in chunks {
                 full.extend_from_slice(&c.unwrap());
@@ -844,6 +1052,7 @@ pub struct TunnelStatsSnapshot {
     pub requests_proxied: u64,
     pub migrations_verified: u64,
     pub key_rotations: u64,
+    pub replays_rejected: u64,
 }
 
 /// Edge-side Zero-Trust UDP tunnel listener. Hidden origins dial OUTBOUND into
@@ -1138,13 +1347,15 @@ impl TunnelEdge {
     }
 
     pub fn stats(&self) -> TunnelStatsSnapshot {
-        let key_rotations: u64 = self
+        let (key_rotations, replays_rejected) = self
             .sessions
             .read()
             .unwrap()
             .values()
-            .map(|s| s.lock().unwrap().cipher.key_rotations)
-            .sum();
+            .fold((0u64, 0u64), |(kr, rr), s| {
+                let g = s.lock().unwrap();
+                (kr + g.cipher.key_rotations, rr + g.cipher.replays_rejected)
+            });
         TunnelStatsSnapshot {
             connected_origins: self.connected_origins(),
             handshakes_completed: self.handshakes_completed.load(Ordering::Relaxed),
@@ -1152,6 +1363,7 @@ impl TunnelEdge {
             requests_proxied: self.requests_proxied.load(Ordering::Relaxed),
             migrations_verified: self.migrations_verified.load(Ordering::Relaxed),
             key_rotations,
+            replays_rejected,
         }
     }
 

@@ -3,18 +3,21 @@ name = "aegis-tunnel"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Maglev consistent hashing, circuit breaker, Zero-Trust Noise_IK + Hybrid PQ-PSK ratcheting UDP origin tunnel, and Wegman-Carter M127 authenticated inter-PoP gossip."
+description = "newnet identity-separated Wire v2 BBRv1 core, Maglev consistent hashing, Zero-Trust Noise_IK + forward-secret PQ-PSK tunnel with RFC 6479 anti-replay, and AGP2 encrypted Wegman-Carter M127 gossip."
 
 [features]
 default = ["asm-accel"]
-asm-accel = ["aegis-asm/asm-accel", "aegis-ddos/asm-accel"]
+asm-accel = ["aegis-asm/asm-accel", "aegis-ddos/asm-accel", "newnet/asm-accel"]
 
 [dependencies]
 aegis-asm = { workspace = true, default-features = false }
 aegis-ddos = { workspace = true, default-features = false }
+newnet = { workspace = true, default-features = false }
+ed25519-dalek = { workspace = true }
 snow = { workspace = true }
 chacha20poly1305 = { workspace = true }
 hkdf = { workspace = true }
 hmac = { workspace = true }
 sha2 = { workspace = true }
 rand = { workspace = true }
+hex = { workspace = true }

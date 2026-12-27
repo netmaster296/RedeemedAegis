@@ -97,12 +97,16 @@ impl CookieEngine {
 
     pub fn from_seed(seed: [u8; 32], rotation_secs: u64) -> Self {
         let epoch = now_unix_secs() / rotation_secs.max(1);
+        let mut prev = [0u8; 32];
+        let mut mac = <HmacSha256 as Mac>::new_from_slice(&seed).expect("hmac");
+        mac.update(b"aegis-cookie-prev-seed-v1");
+        prev.copy_from_slice(&mac.finalize().into_bytes());
         Self {
             rotation_secs: rotation_secs.max(1),
             secrets: Mutex::new(CookieSecrets {
                 epoch,
                 current: seed,
-                previous: seed,
+                previous: prev,
             }),
         }
     }
@@ -409,6 +413,7 @@ pub struct ShieldStatsSnapshot {
 pub struct DdosShield {
     config: Mutex<ShieldConfig>,
     cookies: CookieEngine,
+    l7_cookies: CookieEngine,
     cms_ip: AtomicCountMinSketch,
     cms_subnet: AtomicCountMinSketch,
     shards: [LimiterShard; NUM_SHARDS],
@@ -448,9 +453,11 @@ impl DdosShield {
     pub fn new(config: ShieldConfig) -> Self {
         let now_ms = now_unix_ms();
         let global_burst = config.global_burst;
+        let l7_rot = config.challenge_ttl_secs.max(60);
         Self {
             config: Mutex::new(config),
             cookies: CookieEngine::new(60),
+            l7_cookies: CookieEngine::new(l7_rot),
             cms_ip: AtomicCountMinSketch::new(1000),
             cms_subnet: AtomicCountMinSketch::new(1000),
             shards: std::array::from_fn(|_| LimiterShard {
@@ -534,7 +541,7 @@ impl DdosShield {
         let mut ctx = [0u8; 12];
         ctx[..8].copy_from_slice(&exp.to_le_bytes());
         ctx[8..12].copy_from_slice(&ua_crc.to_le_bytes());
-        let tag = self.cookies.issue(ip, 0, &ctx, now_secs);
+        let tag = self.l7_cookies.issue(ip, 0, &ctx, now_secs);
         format!("{exp:x}.{}", hex::encode(tag))
     }
 
@@ -574,7 +581,7 @@ impl DdosShield {
                 let mut ctx = [0u8; 12];
                 ctx[..8].copy_from_slice(&exp.to_le_bytes());
                 ctx[8..12].copy_from_slice(&ua_crc.to_le_bytes());
-                if self.cookies.verify(&tag, ip, 0, &ctx, now_secs) {
+                if self.l7_cookies.verify(&tag, ip, 0, &ctx, now_secs) {
                     return true;
                 }
             }

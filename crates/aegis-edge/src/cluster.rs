@@ -20,8 +20,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use aegis_ddos::ShieldConfig;
 use aegis_dns::{AnycastTarget, DnsEngine, DnsRecord, DnsServerHandle, RData};
 use aegis_tunnel::{
-    GossipAuth, GossipMessage, GossipOp, TunnelHttpRequest, TunnelHttpResponse, TunnelKeypair,
-    TunnelOriginHandle,
+    GossipAuth, GossipMessage, GossipOp, IdentityDirectory, NewnetIdentity, TunnelHttpRequest,
+    TunnelHttpResponse, TunnelKeypair, TunnelOriginHandle,
 };
 use rand::RngCore;
 
@@ -32,6 +32,10 @@ pub struct ClusterConfig {
     pub edge_bind: SocketAddr,
     pub dns_bind: SocketAddr,
     pub shield_cfg: ShieldConfig,
+    /// Hardened default = `false`. When `false`, untrusted `X-Aegis-Client-IP`
+    /// headers are ignored so external clients cannot spoof `10.0.0.1` to bypass
+    /// CIDR rules or rate limits.
+    pub trust_client_ip_headers: bool,
 }
 
 impl Default for ClusterConfig {
@@ -40,6 +44,7 @@ impl Default for ClusterConfig {
             edge_bind: "127.0.0.1:8080".parse().unwrap(),
             dns_bind: "127.0.0.1:5353".parse().unwrap(),
             shield_cfg: ShieldConfig::default(),
+            trust_client_ip_headers: false,
         }
     }
 }
@@ -50,6 +55,7 @@ impl ClusterConfig {
             edge_bind: "127.0.0.1:0".parse().unwrap(),
             dns_bind: "127.0.0.1:0".parse().unwrap(),
             shield_cfg: ShieldConfig::default(),
+            trust_client_ip_headers: false,
         }
     }
 }
@@ -57,6 +63,7 @@ impl ClusterConfig {
 pub struct AegisCluster {
     pub dns_engine: Arc<DnsEngine>,
     pub dns_server: Mutex<Option<DnsServerHandle>>,
+    pub identity_directory: Arc<IdentityDirectory>,
     pub pops: Vec<Arc<EdgePop>>,
     pub anycast: Mutex<Option<AnycastRouter>>,
     pub edge_addr: SocketAddr,
@@ -118,14 +125,29 @@ impl AegisCluster {
             .map_err(|e| format!("dns bind failed: {e}"))?;
         let dns_addr = dns_server.udp_addr;
 
-        // 2) Zero-Trust Origin Keypairs (allowlisted on every Edge PoP)
-        let origin_alpha_kp = TunnelKeypair::generate();
-        let origin_beta_kp = TunnelKeypair::generate();
-        let mut allowed_origins = HashMap::new();
-        allowed_origins.insert("origin-alpha".to_string(), origin_alpha_kp.public);
-        allowed_origins.insert("origin-beta".to_string(), origin_beta_kp.public);
+        // 2) `newnet` Identity-First Core: generate Ed25519 + X25519 certified
+        //    identities (`NEWNET-CERT1`) for every hidden origin, separating
+        //    permanent cryptographic `NodeId` from mutable network destinations!
+        let identity_directory = Arc::new(IdentityDirectory::new());
+        let origin_alpha_id = NewnetIdentity::generate("origin-alpha");
+        let origin_beta_id = NewnetIdentity::generate("origin-beta");
 
-        // 3) Spawn 3 Independent Edge PoPs
+        let alpha_cert = origin_alpha_id.issue_cert(86_400);
+        let beta_cert = origin_beta_id.issue_cert(86_400);
+        let alpha_rec = identity_directory
+            .register_certified("origin-alpha", origin_alpha_id.ed_pub(), &alpha_cert, None)
+            .map_err(|e| format!("origin-alpha NEWNET-CERT1 verify failed: {e:?}"))?;
+        let beta_rec = identity_directory
+            .register_certified("origin-beta", origin_beta_id.ed_pub(), &beta_cert, None)
+            .map_err(|e| format!("origin-beta NEWNET-CERT1 verify failed: {e:?}"))?;
+
+        let origin_alpha_kp = TunnelKeypair::from_newnet_identity(&origin_alpha_id);
+        let origin_beta_kp = TunnelKeypair::from_newnet_identity(&origin_beta_id);
+        let mut allowed_origins = HashMap::new();
+        allowed_origins.insert("origin-alpha".to_string(), alpha_rec.x25519_pub);
+        allowed_origins.insert("origin-beta".to_string(), beta_rec.x25519_pub);
+
+        // 3) Spawn 3 Independent Edge PoPs, each with its own certified `newnet` NodeId
         let pop_specs = [
             ("iad-01", "us-east"),
             ("lhr-01", "eu-west"),
@@ -135,9 +157,12 @@ impl AegisCluster {
         let mut pop_keys = Vec::with_capacity(pop_specs.len());
 
         for (id, region) in pop_specs {
-            let pop_kp = TunnelKeypair::generate();
+            let pop_ident = NewnetIdentity::generate(id);
+            let pop_cert = pop_ident.issue_cert(86_400);
+            let pop_kp = TunnelKeypair::from_newnet_identity(&pop_ident);
             let pop = EdgePop::spawn(
                 id,
+                pop_ident.node_id.clone(),
                 region,
                 "127.0.0.1:0".parse().unwrap(),
                 pop_kp.clone(),
@@ -146,8 +171,12 @@ impl AegisCluster {
                 gossip_secret,
                 Arc::clone(&dns_engine),
                 cfg.shield_cfg.clone(),
+                cfg.trust_client_ip_headers,
             )
             .map_err(|e| format!("pop {id} bind failed: {e}"))?;
+            identity_directory
+                .register_certified(id, pop_ident.ed_pub(), &pop_cert, Some(pop.tunnel.local_addr))
+                .map_err(|e| format!("pop {id} NEWNET-CERT1 verify failed: {e:?}"))?;
             pops.push(pop);
             pop_keys.push(pop_kp.public);
         }
@@ -186,6 +215,7 @@ impl AegisCluster {
         Ok(Arc::new(Self {
             dns_engine,
             dns_server: Mutex::new(Some(dns_server)),
+            identity_directory,
             pops,
             anycast: Mutex::new(Some(anycast)),
             edge_addr,
@@ -338,6 +368,21 @@ fn serve_hidden_origin(
                     ("X-Origin-Node".into(), origin_id.to_string()),
                 ],
                 body: format!("{{\"origin\":\"{origin_id}\",\"compute_render\":{n},\"coalesced_safe\":true}}").into_bytes(),
+            }
+        }
+        "/api/private-session" => {
+            // Deliberately emits Set-Cookie WITH Cache-Control: max-age=120 so
+            // security tests verify EdgeCache hard-refuses caching Set-Cookie!
+            TunnelHttpResponse {
+                req_id: req.req_id,
+                status: 200,
+                headers: vec![
+                    ("Content-Type".into(), "application/json".into()),
+                    ("Cache-Control".into(), "public, max-age=120".into()),
+                    ("Set-Cookie".into(), format!("session_tok=user-{n}; HttpOnly; SameSite=Strict")),
+                    ("X-Origin-Node".into(), origin_id.to_string()),
+                ],
+                body: format!("{{\"origin\":\"{origin_id}\",\"session_render\":{n}}}").into_bytes(),
             }
         }
         "/api/dynamic" => TunnelHttpResponse {

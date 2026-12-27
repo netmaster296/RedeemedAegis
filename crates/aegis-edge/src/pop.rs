@@ -46,6 +46,7 @@ pub struct SecurityEvent {
 #[derive(Clone, Debug)]
 pub struct PopTelemetry {
     pub pop_id: String,
+    pub node_id: String,
     pub region: String,
     pub healthy: bool,
     pub http_addr: SocketAddr,
@@ -69,16 +70,19 @@ pub struct PopTelemetry {
     pub tunnel_origins: Vec<String>,
     pub tunnel_rotations: u64,
     pub tunnel_migrations: u64,
+    pub tunnel_replays_rejected: u64,
     pub p50_us: u64,
     pub p99_us: u64,
 }
 
 pub struct EdgePop {
     pub pop_id: String,
+    pub node_id: String,
     pub region: String,
     pub http_addr: SocketAddr,
     pub gossip_addr: SocketAddr,
     pub healthy: Arc<AtomicBool>,
+    pub trust_client_ip_headers: Arc<AtomicBool>,
     pub ddos: Arc<DdosShield>,
     pub waf: Arc<WafEngine>,
     pub kv: Arc<EdgeKvStore>,
@@ -101,6 +105,7 @@ impl EdgePop {
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         pop_id: impl Into<String>,
+        node_id: impl Into<String>,
         region: impl Into<String>,
         http_bind: SocketAddr,
         tunnel_keypair: TunnelKeypair,
@@ -109,8 +114,10 @@ impl EdgePop {
         gossip_secret: [u8; 32],
         dns: Arc<DnsEngine>,
         shield_cfg: ShieldConfig,
+        trust_client_ip_headers: bool,
     ) -> std::io::Result<Arc<Self>> {
         let pop_id = pop_id.into();
+        let node_id = node_id.into();
         let region = region.into();
 
         let http_listener = TcpListener::bind(http_bind)?;
@@ -152,10 +159,12 @@ impl EdgePop {
 
         let pop = Arc::new(Self {
             pop_id,
+            node_id,
             region,
             http_addr,
             gossip_addr,
             healthy: Arc::new(AtomicBool::new(true)),
+            trust_client_ip_headers: Arc::new(AtomicBool::new(trust_client_ip_headers)),
             ddos: Arc::new(DdosShield::new(shield_cfg)),
             waf,
             kv,
@@ -252,6 +261,10 @@ impl EdgePop {
         self.healthy.load(Ordering::Relaxed)
     }
 
+    pub fn set_trust_client_ip_headers(&self, trust: bool) {
+        self.trust_client_ip_headers.store(trust, Ordering::Relaxed);
+    }
+
     pub fn recent_events(&self) -> Vec<SecurityEvent> {
         self.events.lock().unwrap().iter().cloned().collect()
     }
@@ -327,11 +340,16 @@ impl EdgePop {
         let start = Instant::now();
         self.total_requests.fetch_add(1, Ordering::Relaxed);
 
-        // Allow simulated client IP header in local loopback testing
-        let client_ip = req
-            .header("x-aegis-client-ip")
-            .and_then(|s| s.parse::<IpAddr>().ok())
-            .unwrap_or_else(|| peer.ip());
+        // Security Hardening: NEVER trust client-supplied `X-Aegis-Client-IP`
+        // headers unless explicitly enabled for controlled loopback simulations
+        // (prevents CIDR firewall & rate-limit bypass by untrusted clients!).
+        let client_ip = if self.trust_client_ip_headers.load(Ordering::Relaxed) {
+            req.header("x-aegis-client-ip")
+                .and_then(|s| s.parse::<IpAddr>().ok())
+                .unwrap_or_else(|| peer.ip())
+        } else {
+            peer.ip()
+        };
 
         // 1) Internal PoP Health Check (used by Maglev Anycast Front-Door)
         if req.path == "/_aegis/health" {
@@ -505,7 +523,10 @@ impl EdgePop {
         }
 
         // 6) Tiered Edge Cache (with Singleflight Coalescing) + Zero-Trust Origin Tunnel
-        let is_cacheable_method = req.method == "GET" || req.method == "HEAD";
+        // Hardened RFC 9111 shared-cache guard: bypass shared cache whenever the
+        // client sends an `Authorization` header (prevents cross-user data leaks!).
+        let has_auth_hdr = req.header("authorization").is_some();
+        let is_cacheable_method = (req.method == "GET" || req.method == "HEAD") && !has_auth_hdr;
         let host = req.host().unwrap_or("edge.aegis.local");
         let vary_key = req.header("accept-encoding").unwrap_or("");
         let ckey = cache_key(host, &req.method, &effective_target, vary_key);
@@ -647,10 +668,11 @@ impl EdgePop {
             _ => "OK",
         };
         let mut out = format!(
-            "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nX-Aegis-PoP: {} ({})\r\nX-Aegis-Cache: {}\r\nConnection: close\r\n",
+            "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nX-Aegis-PoP: {} ({})\r\nX-Aegis-NodeId: {}\r\nX-Aegis-Cache: {}\r\nConnection: close\r\n",
             body.len(),
             self.pop_id,
             self.region,
+            self.node_id,
             cache_status.as_header_value()
         );
         for (k, v) in headers {
@@ -688,6 +710,7 @@ impl EdgePop {
 
         PopTelemetry {
             pop_id: self.pop_id.clone(),
+            node_id: self.node_id.clone(),
             region: self.region.clone(),
             healthy: self.is_healthy(),
             http_addr: self.http_addr,
@@ -711,6 +734,7 @@ impl EdgePop {
             tunnel_origins: ts.connected_origins,
             tunnel_rotations: ts.key_rotations,
             tunnel_migrations: ts.migrations_verified,
+            tunnel_replays_rejected: ts.replays_rejected,
             p50_us: p50,
             p99_us: p99,
         }

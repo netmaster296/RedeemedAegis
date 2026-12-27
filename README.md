@@ -5,7 +5,7 @@
 <h1 align="center">RedeemedAegis: future-proof infrastructure</h1>
 
 <p align="center">
-  <strong>Assembler-Accelerated, Hypersecure Local Edge Cloud &amp; Cloudflare Competitor Architecture ($0 Spend)</strong>
+  <strong>An open-source, assembler-accelerated, identity-first edge cloud you can run on your own machine in 60 seconds — at $0 spend.</strong>
 </p>
 
 <p align="center">
@@ -14,127 +14,133 @@
 
 ---
 
-**RedeemedAegis** is a complete, multi-PoP, assembler-accelerated edge security and content-delivery infrastructure running **100% locally on `127.0.0.1` at $0 spend**. It unifies the low-level networking, inline x86_64 assembly, information-theoretic authentication, and zero-allocation systems patterns from the [`netmaster296`](https://github.com/netmaster296) engineering portfolio (`newnet`, `zos-hlasm-kvstore`, `Quantum-Connection-Protocol`, `Algorithmic-Trading`, `courtlistener-workbench`, `variant-workbench`) into a cohesive 8-crate Rust workspace.
+## A Gift to the Open-Source Community
 
-## Architecture Overview
+Modern internet infrastructure shouldn't be a black box owned by three hyperscalers. **RedeemedAegis** is a transparent, hackable, real-world edge cloud built from first principles in Rust and hand-written x86_64 assembly — giving developers, researchers, and self-hosters a complete local Cloudflare-class network stack:
+
+- **Identity Separated from Destination (`newnet` Core):** Powered directly by [`netmaster296/newnet`](https://github.com/netmaster296/newnet). Every Edge PoP and hidden origin is addressed by a permanent **Ed25519-certified cryptographic `NodeId`** (`NEWNET-CERT1` + zero-downtime `NEWNET-HAND1` rotation) instead of a mutable IP address. Hidden origins dial **outbound only** — zero listening public ports to scan or DDoS.
+- **100% Reverse-Compatible with Existing Apps:** Standard browsers, `curl`, DNS resolvers, and legacy TCP/UDP services work out of the box with zero code changes. RedeemedAegis terminates standard HTTP/1.1, DNS, DoH, and legacy TCP (`NewnetLegacyBridge` over `newnet` Wire v2 BBRv1) while upgrading transport security behind the scenes.
+- **Hand-Written x86_64 Assembly Speed (with Pure-Safe Fallback):** AVX2 WAF screening (**26.1 GB/s**), AVX2 HTTP CRLF scanning (**63.9 GB/s**), register-resident $\mathbb{F}_{2^{127}-1}$ Wegman–Carter MAC (**3.64 GB/s**), SSE4.2 CRC32C (**14.2 GB/s**), and AVX2 2x-ChaCha20 — PLUS a bit-identical `--no-default-features` build enforcing `#![forbid(unsafe_code)]` across every single crate.
+- **Adversarially Audited & Hardened:** We audited our own data-in-transit and data-at-rest surfaces, documented **all 13 findings transparently** in [`docs/SECURITY_AUDIT.md`](docs/SECURITY_AUDIT.md), remediated 12 immediately in code, and locked every single fix down with automated proof tests.
+
+---
+
+## Try It in 60 Seconds ($0 Spend, Zero Cloud Accounts)
+
+```bash
+git clone https://github.com/netmaster296/RedeemedAegis.git
+cd RedeemedAegis
+cargo run --release --bin aegis-cluster
+```
+
+Then open **`http://127.0.0.1:8888`** in your browser!
+- Click **"Try It Live (3-Step Guided Demo)"** on the Welcome splash page to watch a live request traverse Maglev Anycast, the `newnet`-certified encrypted tunnel, an Aegis-Workers edge isolate, and the AVX2 WAF blocking live SQLi & HTTP smuggling payloads.
+- Switch to the **Live NOC Deck** tab to drain/restore PoPs (`iad-01`, `lhr-01`, `nrt-01`), trigger encrypted `AGP2` global cache purges, or toggle Under Attack mode.
+- Switch to the **Security & `newnet` Core** tab to inspect live cryptographic `NodeId` identities and data-in-transit/at-rest defense telemetry.
+
+Or run the automated end-to-end smoke test & benchmark suite:
+```bash
+cargo run --release --bin aegis-cluster -- --smoke-test
+cargo run --release --bin aegis-bench
+```
+
+---
+
+## Architecture at a Glance
 
 ```mermaid
 flowchart TD
-    Client["Client (HTTP / DoH / UDP DNS)"]
-    DNS["aegis-dns<br/>Authoritative UDP/TCP DNS<br/>Ed25519 DNSSEC RRSIG + ANY Refusal"]
-    Anycast["Maglev Anycast Front-Door<br/>Consistent Hash Ring (M = 65537)<br/>Live Health Probes + Auto Failover"]
+    Client["Legacy &amp; Modern Clients<br/>(HTTP/1.1, DoH, UDP DNS, Legacy TCP)"]
+    DNS["aegis-dns<br/>Authoritative UDP/TCP DNS<br/>Ed25519 DNSSEC RRSIG + Time Window<br/>RFC 8482 ANY Refusal + NXDOMAIN Policy"]
+    Anycast["Maglev Anycast Front-Door<br/>Consistent Hash Ring (M = 65,537)<br/>Live Health Probes + Auto Failover"]
 
     subgraph Fleet["Multi-PoP Local Edge Fleet (127.0.0.1)"]
-        PoP1["PoP: iad-01 (us-east)"]
-        PoP2["PoP: lhr-01 (eu-west)"]
-        PoP3["PoP: nrt-01 (ap-northeast)"]
+        PoP1["PoP: iad-01 (us-east)<br/>newnet NodeId"]
+        PoP2["PoP: lhr-01 (eu-west)<br/>newnet NodeId"]
+        PoP3["PoP: nrt-01 (ap-northeast)<br/>newnet NodeId"]
     end
 
-    subgraph Pipeline["Per-PoP Request Pipeline (x86_64 ASM Hot Path)"]
-        P1["1. Strict RFC 9112 Parser<br/>AVX2 find_crlf (63.9 GB/s)<br/>Anti-Smuggling CL.TE / TE.CL"]
-        P2["2. Multi-Layer DDoS Shield<br/>Stateless M127 Cookies + Atomic CMS<br/>Hierarchical Token Buckets + Bot Challenge"]
-        P3["3. AVX2 WAF Engine<br/>11-Trigger SIMD Screen (26.1 GB/s)<br/>Multi-Pass Decoder + OWASP + CIDR DSL"]
-        P4["4. Aegis-Workers VM<br/>Gas-Metered Bytecode Isolate (2.16 us)<br/>Live Edge KV + Constant-Time HMAC"]
-        P5["5. Tiered Edge Cache + CAS KV<br/>Singleflight Coalescing (N -> 1)<br/>ETag 304 + Instant Tag/Prefix Purge"]
+    subgraph Pipeline["Per-PoP Defense &amp; Compute Pipeline"]
+        P1["1. Strict RFC 9112 Parser — AVX2 find_crlf (63.9 GB/s) + Anti-Smuggling"]
+        P2["2. Multi-Layer DDoS Shield — M127 Cookies + Atomic CMS + Token Buckets"]
+        P3["3. AVX2 WAF — 11-Trigger Screen (26.1 GB/s) + 3-Pass Decoder + CIDR DSL"]
+        P4["4. Aegis-Workers VM — Gas-Metered Isolate (2.16 us) + Live Edge KV"]
+        P5["5. Edge Cache &amp; CAS KV — Singleflight (N-&gt;1) + Set-Cookie/Auth Guards + AKV2 AEAD"]
     end
 
-    Gossip["Control Plane &amp; Local NOC Dashboard<br/>Wegman-Carter F_{2^127-1} M127 Gossip (3.64 GB/s)"]
+    Gossip["Authenticated NOC Control Plane (POST + ct_eq_32 Token)<br/>AGP2 Encrypted Gossip: AVX2 ChaCha20 + M127 MAC"]
 
-    subgraph Origins["Hidden Zero-Trust Origins (ZERO Inbound Ports)"]
-        O1["origin-alpha<br/>Outbound Noise_IK + Hybrid PQ-PSK UDP"]
-        O2["origin-beta<br/>Key Ratchet + Connection Migration"]
+    subgraph Core["newnet Identity-First Core &amp; Hidden Origins (ZERO Public Ports)"]
+        O1["origin-alpha (newnet NodeId)<br/>AGT2 Noise_IK + Forward PQ-PSK Ratchet + RFC 6479 Replay Window"]
+        O2["origin-beta (newnet NodeId)<br/>Connection Migration + Circuit Breakers"]
+        Legacy["NewnetLegacyBridge (newnet::gate BBRv1)<br/>Unmodified Legacy TCP/UDP Services"]
     end
 
     Client -->|UDP :5353 / DoH| DNS
     Client -->|HTTP :8080| Anycast
+    Client -.->|Unmodified TCP| Legacy
     Anycast --> PoP1 & PoP2 & PoP3
     PoP1 --> P1 --> P2 --> P3 --> P4 --> P5
-    P5 <-->|AGT2 Encrypted UDP Tunnel| O1 & O2
-    Gossip -.->|AGP1 Signed Purges &amp; KV Sync| PoP1 & PoP2 & PoP3
+    P5 <-->|Encrypted Outbound Tunnel| O1 & O2
+    Gossip -.->|AGP2 Ciphertext + M127| PoP1 & PoP2 & PoP3
 ```
+
+---
 
 ## Workspace Crates
 
-| Crate | Purpose | Key Technologies & Primitives |
+| Crate | Role | Highlights |
 | :--- | :--- | :--- |
-| **`aegis-asm`** | Hand-written x86_64 inline-assembly hot-path kernels + bit-identical `#![forbid(unsafe_code)]` fallback | AVX2 11-trigger WAF scan, AVX2 CRLF scan, AVX2 branchless `tolower`, register-resident x86_64 `mul`/`add`/`adc`/`shld`/`btr` $\mathbb{F}_{2^{127}-1}$ Wegman–Carter MAC, SSE4.2 `crc32c`, AVX2 2x-ChaCha20, `bsf` bitmap scanner, `ct_eq_16/32`, `rep stosb` `secure_zero`, `lfence; rdtsc` |
-| **`aegis-ddos`** | Multi-layer L3/L4/L7 DDoS & bot defense | Stateless 16B Wegman–Carter M127 cookies (`40/147 = 0.27` amp bound, 60s dual-epoch rotation), lock-free 4×4096 `AtomicU64` Count-Min Sketch, hierarchical per-IP / `/24` / global token buckets, L4 auto-ban, stateless `__aegis_chk` cryptographic cookie challenge |
-| **`aegis-waf`** | Wire-speed HTTP anti-smuggling parser & WAF | Zero-copy RFC 9112 parser (`CL.TE`/`TE.CL`, duplicate `Content-Length`, bare CR/LF rejection), AVX2 benign fast-path bypass, 3-pass URL/HTML/SQL-comment canonicalizer, OWASP SQLi/XSS/LFI/CMDi/SSRF/Log4Shell/SSTI rules, declarative IPv4 CIDR Firewall DSL |
-| **`aegis-kv`** | Edge KV & Tiered HTTP Edge Cache | 64 cache-line-aligned shards (`zos-hlasm-kvstore` inspired), optimistic versioned CAS (`put_if_version`), TTL & tombstone compaction, CRC32C binary snapshots (`AKV1`), HTTP `Cache-Control`/`ETag`/`Vary`, **Singleflight Request Coalescing**, instant URL/prefix/`Cache-Tag` purge |
-| **`aegis-dns`** | Authoritative DNS, DoH & Ed25519 DNSSEC | Full RFC 1035 UDP/TCP server, **Ed25519 DNSSEC (Algorithm 15)** `DNSKEY` & `RRSIG` signing/verification, DNS-over-HTTPS (RFC 8484 `/dns-query`), RFC 8482 `ANY` anti-amplification refusal, RRL, NXDOMAIN blocklist, health-aware Anycast steering |
-| **`aegis-tunnel`** | Zero-Trust Origin Tunnels, Maglev & Gossip | Maglev consistent hash ring (`M = 65537`), `CircuitBreaker`, outbound-only `AGT2` UDP origin tunnel (`Noise_IK_25519_ChaChaPoly_SHA256` + stateless 16B cookie + Hybrid PQ-PSK HKDF ratchet every 1,000 packets + `PATH_CHALLENGE` connection migration), Wegman–Carter M127 signed cluster gossip (`AGP1`) with replay protection |
-| **`aegis-workers`** | Sandboxed Serverless Edge Compute VM | Zero-dependency AegisScript compiler + stack bytecode VM with deterministic **instruction gas limit** (halts infinite loops), memory cap, live `aegis-kv` bindings, route rewrites, and constant-time HMAC verification |
-| **`aegis-edge`** | Multi-PoP Cluster, Anycast Router, NOC Dashboard & CLIs | `aegis-cluster` (3 PoPs + 2 Hidden Origins + Maglev + DNS + embedded Baroque-themed NOC Dashboard), `aegis-bench`, and `aegis-ctl` |
+| **`aegis-asm`** | Hand-written x86_64 assembly hot paths | AVX2 WAF 11-trigger scan, AVX2 CRLF scan, AVX2 branchless `tolower`, register-resident $\mathbb{F}_{2^{127}-1}$ M127 MAC, SSE4.2 CRC32C, AVX2 2x-ChaCha20, BSF bitmap, `ct_eq_16/32`, `rep stosb` `secure_zero`, `lfence; rdtsc` + pure-safe fallback |
+| **`aegis-ddos`** | L3/L4/L7 DDoS & bot mitigation | Stateless 16B M127 cookies (`40/147 = 0.27` amp bound), 4×4096 lock-free `AtomicU64` Count-Min Sketch, hierarchical per-IP/`/24`/global token buckets, L4 auto-ban, stateless `__aegis_chk` cookie challenge |
+| **`aegis-waf`** | Strict HTTP parser & WAF | RFC 9112 anti-smuggling (`CL.TE`/`TE.CL`, duplicate `Content-Length`, bare CR/LF), AVX2 fast-path bypass, 3-pass URL/HTML/SQL-comment decoder, OWASP rules, IPv4 CIDR Firewall DSL |
+| **`aegis-kv`** | Edge KV & Tiered Edge Cache | 64 cache-line-aligned CAS shards, **`AKV2` ChaCha20-Poly1305 encrypted-at-rest snapshots**, `rep stosb` heap scrubbing on delete/purge/drop, Singleflight coalescing, `Set-Cookie`/`Authorization` leak guards |
+| **`aegis-dns`** | Authoritative DNS, DoH & DNSSEC | RFC 1035 UDP/TCP, **Ed25519 DNSSEC (Alg 15)** `DNSKEY`/`RRSIG` with strict `[inception, expiration]` window verification, DoH (RFC 8484), RFC 8482 `ANY` refusal, NXDOMAIN policy, health-aware Anycast |
+| **`aegis-tunnel`** | `newnet` core, tunnels, Maglev & gossip | Direct [`newnet`](https://github.com/netmaster296/newnet) `Identity` (`NEWNET-CERT1`/`NEWNET-HAND1`) + `NewnetLegacyBridge` (BBRv1 `GateEngine`/`ExitEngine`), Maglev (`M=65537`), `AGT2` tunnel with RFC 6479 256-bit anti-replay & one-way forward-secret PQ-PSK ratchet, `AGP2` encrypted M127 gossip |
+| **`aegis-workers`** | Sandboxed Serverless Edge VM | Zero-dependency AegisScript compiler + stack bytecode VM with strict instruction gas limit (halts infinite loops), 64 KiB memory budget, live KV bindings, constant-time HMAC |
+| **`aegis-edge`** | Cluster, Anycast, Splash/NOC UI & CLIs | `aegis-cluster`, `aegis-bench`, `aegis-ctl`, CSRF/token-hardened Splash & NOC Dashboard, and full E2E + security-audit proof suites |
 
-## Real Measured Benchmarks (Local Loopback, AMD Ryzen 9 7900X)
+---
 
-Measured via `cargo run --release --bin aegis-bench` (`x86_64-pc-windows-msvc`, `opt-level = 3`, `lto = "thin"`):
+## Real Measured Benchmarks (AMD Ryzen 9 7900X, Local Loopback)
 
-### 1. Hand-Written x86_64 Assembly vs. Optimized Scalar Rust
+Measured with `cargo run --release --bin aegis-bench` (`opt-level = 3`, `lto = "thin"`):
 
-| Kernel | Buffer | x86_64 ASM Throughput | Scalar Throughput | Cycles / Op (`rdtsc`) | Speedup |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **AVX2 HTTP CRLF Scan** (`vpcmpeqb`/`vpmovmskb`) | 16 KiB | **63.93 GB/s** (`256.3 ns`) | 4.86 GB/s (`3,374.5 ns`) | 1,202 cyc | **13.17×** |
-| **AVX2 Branchless ASCII `tolower`** (`vpaddb`/`vpcmpgtb`) | 16 KiB | **54.13 GB/s** (`302.7 ns`) | 4.18 GB/s (`3,922.4 ns`) | 1,420 cyc | **12.96×** |
-| **AVX2 WAF 11-Trigger Screen** (11 SIMD trigger bytes) | 16 KiB | **26.06 GB/s** (`628.7 ns`) | 2.45 GB/s (`6,679.2 ns`) | 2,950 cyc | **10.62×** |
-| **SSE4.2 Hardware CRC32C** (`crc32 r64, r64`) | 16 KiB | **14.24 GB/s** (`1,150.7 ns`) | 0.31 GB/s (`52,180.7 ns`) | 5,398 cyc | **45.35×** |
-| **x86_64 M127 Wegman–Carter MAC** (`mul`/`adc`/`shld`/`btr`) | 4 KiB | **3.64 GB/s** (`1,126.2 ns`) | 1.46 GB/s (`2,806.9 ns`) | 5,283 cyc | **2.49×** |
-| **x86_64 BSF Bitmap Range Scan** (`bsf r64, r64`) | 2048 bits | **3.06 GB/s** (`83.6 ns`) | 0.87 GB/s (`294.1 ns`) | 392 cyc | **3.52×** |
-| **AVX2 2x-ChaCha20 Stream Cipher** (`vpshufb`) | 16 KiB | **1.46 GB/s** (`11,230 ns`) | 0.92 GB/s (`17,831 ns`) | 52,682 cyc | **1.59×** |
+| Kernel / Workload | RedeemedAegis Result | Scalar Reference | Speedup / Latency |
+| :--- | :---: | :---: | :---: |
+| **AVX2 HTTP CRLF Scan** (16 KiB) | **63.93 GB/s** (`256.3 ns`) | 4.86 GB/s | **13.17×** (`1,202 cyc`) |
+| **AVX2 Branchless ASCII `tolower`** (16 KiB) | **54.13 GB/s** (`302.7 ns`) | 4.18 GB/s | **12.96×** (`1,420 cyc`) |
+| **AVX2 WAF 11-Trigger Screen** (16 KiB) | **26.06 GB/s** (`628.7 ns`) | 2.45 GB/s | **10.62×** (`2,950 cyc`) |
+| **SSE4.2 Hardware CRC32C** (16 KiB) | **14.24 GB/s** (`1,150.7 ns`) | 0.31 GB/s | **45.35×** (`5,398 cyc`) |
+| **x86_64 M127 Wegman–Carter MAC** (4 KiB) | **3.64 GB/s** (`1,126.2 ns`) | 1.46 GB/s | **2.49×** (`5,283 cyc`) |
+| **x86_64 BSF Bitmap Range Scan** (2048 bits) | **3.06 GB/s** (`83.6 ns`) | 0.87 GB/s | **3.52×** (`392 cyc`) |
+| **AVX2 2x-ChaCha20 Stream Cipher** (16 KiB) | **1.46 GB/s** (`11.23 µs`) | 0.92 GB/s | **1.59×** |
+| **Maglev Consistent Hash Ring** (`M = 65537`) | **352.92 M lookups/sec** | — | `2.8 ns/lookup` |
+| **Aegis-Workers Bytecode VM** (+ live KV) | **463,819 execs/sec** | — | `2.16 µs/exec` |
+| **Live 3-PoP Loopback Edge Cache HIT** | **1,530 req/s** | — | `p50 632 µs` / `p99 957 µs` |
+| **Live 3-PoP Hidden Origin Tunnel** | **1,350 req/s** | — | `p50 721 µs` / `p99 1,055 µs` |
 
-### 2. Edge Subsystems & Live 3-PoP Loopback Cluster (`127.0.0.1`)
+---
 
-| Workload | Throughput | Latency |
-| :--- | :---: | :---: |
-| **Maglev Consistent Hash Ring** (`M = 65537`, 10 PoPs) | **352.92 M lookups/sec** | `2.8 ns/lookup` (`991 µs` build) |
-| **Aegis-Workers Bytecode VM** (gas-metered + live KV get) | **463,819 execs/sec** | `2.16 µs/exec` |
-| **Live Edge Cache HIT** (fresh TCP + Maglev + AVX2 WAF + Cache) | **1,530 req/s** | `p50 632 µs` / `p99 957 µs` |
-| **Live Aegis-Workers Isolate** (`/edge/hello`, zero origin) | **1,522 req/s** | `p50 643 µs` / `p99 899 µs` |
-| **Live AVX2 WAF Attack Block** (SQLi 403 reject) | **1,469 req/s** | `p50 671 µs` / `p99 903 µs` |
-| **Live Hidden Origin Tunnel** (TCP + Maglev + `Noise_IK` + PQ-PSK UDP) | **1,350 req/s** | `p50 721 µs` / `p99 1,055 µs` |
+## Security Transparency & Verification
 
-## Quickstart ($0 Local Execution)
+We believe community infrastructure earns trust by proving its own weaknesses first. Read our full self-audit of **13 Data-in-Transit and Data-at-Rest findings** (12 fixed & test-proven, 1 explicit local-TLS scope boundary) in [`docs/SECURITY_AUDIT.md`](docs/SECURITY_AUDIT.md), and run all verification suites locally:
 
-### 1. Run the Complete Local Multi-PoP Edge Cloud & NOC Dashboard
-```powershell
-cargo run --release --bin aegis-cluster
-```
-- **Baroque NOC Control Dashboard**: open `http://127.0.0.1:8888` (fire live SQLi/XSS/LFI/Log4Shell/HTTP-Smuggling attacks, trigger Wegman–Carter M127 global cache purges, kill/restore PoPs to watch Maglev + DNS Anycast failover live!)
-- **Anycast Edge Front-Door**: `http://127.0.0.1:8080` (try `/`, `/api/catalog`, `/edge/hello`, `/edge/canary`, `/dns-query`)
-- **Authoritative + Ed25519 DNSSEC UDP DNS**: `127.0.0.1:5353`
+```bash
+# Default x86_64 inline-assembly build (all unit + E2E + security-audit proofs)
+cargo test --workspace
 
-### 2. Run the Automated Live Multi-PoP Smoke Test
-```powershell
+# Pure-safe Rust build (#![forbid(unsafe_code)] across all 8 workspace crates)
+cargo test --workspace --no-default-features
+
+# Live 3-PoP smoke test (origin tunnel, cache, WAF, AGP2 purge, DoH/DNSSEC, failover, CSRF)
 cargo run --release --bin aegis-cluster -- --smoke-test
 ```
 
-### 3. Control a Running Cluster via `aegis-ctl`
-```powershell
-cargo run --release --bin aegis-ctl -- status
-cargo run --release --bin aegis-ctl -- purge-tag catalog
-cargo run --release --bin aegis-ctl -- kv-put canary:target v2
-cargo run --release --bin aegis-ctl -- pop-toggle iad-01 false
-cargo run --release --bin aegis-ctl -- dns-query app.aegis.local
-```
+## Contributing & Community
 
-### 4. Verify Both x86_64 ASM and Pure-Safe `#![forbid(unsafe_code)]` Builds
-```powershell
-cargo test --workspace
-cargo test --workspace --no-default-features
-cargo run --release --bin aegis-bench
-```
-
-## Honest Engineering Scope & Local-vs-Production Notes
-
-RedeemedAegis is designed so the **entire control plane, data plane, cryptographic tunnel, DNSSEC authority, WAF, DDoS shield, cache, KV, and serverless VM run genuinely on `127.0.0.1` at $0 spend**. Compared against a global bare-metal Tier-1 CDN deployment:
-
-1. **Anycast Routing**: Real BGP Anycast ECMP across physical colocation PoPs is simulated locally by `AnycastRouter` (`MaglevRing M=65537`) routing across 3 independent local PoP processes (`iad-01`, `lhr-01`, `nrt-01`) plus dynamic DNS Anycast record updates.
-2. **Post-Quantum Layer**: The tunnel uses a **Hybrid PQ-PSK Ratchet** (`Noise_IK_25519_ChaChaPoly_SHA256` mixed with a 256-bit pre-shared post-quantum/QKD key via HKDF-SHA256 with automatic forward-secret key rotation and `rep stosb` erasure). Upgrading to interactive NIST ML-KEM-768/1024 requires swapping the static PSK seed for an ML-KEM encapsulation roundtrip.
-3. **Packet Capture**: Production multi-Tbps L3/L4 SYN/UDP filtering moves the `aegis-ddos` stateless cookie & Count-Min Sketch logic into Linux XDP/eBPF NIC drivers; locally, it runs in portable userspace Rust + x86_64 inline assembly on both Windows and Linux.
-4. **Audit Status**: This is an original research & portfolio systems infrastructure — not externally audited for holding production customer secrets or public TLS certificates (no paid CA/domain required locally).
-
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for wire format specifications (`AGT2`, `AGP1`, `AKV1`) and the bare-metal production deployment blueprint.
-
-## License
-
-Licensed under **GPL-3.0-only**. See [`LICENSE`](LICENSE).
+RedeemedAegis is open-source under **GPL-3.0-only** — built for learning, hacking, auditing, and scaling toward sovereign edge infrastructure.
+- Architecture & Bare-Metal BGP/XDP Blueprint: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
+- Data-in-Transit & Data-at-Rest Audit Report: [`docs/SECURITY_AUDIT.md`](docs/SECURITY_AUDIT.md)
+- How to Contribute: [`CONTRIBUTING.md`](CONTRIBUTING.md)
+- Security Disclosure Policy: [`SECURITY.md`](SECURITY.md)

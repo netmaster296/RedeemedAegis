@@ -17,7 +17,10 @@ use aegis_tunnel::GossipOp;
 
 #[test]
 fn full_local_cloudflare_competitor_gauntlet() {
-    let cluster = AegisCluster::start(ClusterConfig::ephemeral()).expect("cluster boot");
+    let mut cfg = ClusterConfig::ephemeral();
+    // Explicitly opt-in to simulated multi-IP headers for this multi-attacker test
+    cfg.trust_client_ip_headers = true;
+    let cluster = AegisCluster::start(cfg).expect("cluster boot");
     let dash = DashboardServer::spawn("127.0.0.1:0".parse().unwrap(), Arc::clone(&cluster))
         .expect("dashboard boot");
     let edge = cluster.edge_addr;

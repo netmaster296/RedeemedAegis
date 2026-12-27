@@ -437,8 +437,22 @@ pub fn decode_response(packet: &[u8]) -> Result<DecodedResponse, &'static str> {
     })
 }
 
-/// Cryptographically verify the Ed25519 `RRSIG` record inside a DNS wire response!
+/// Cryptographically verify the Ed25519 `RRSIG` record AND its `[inception, expiration]`
+/// validity window inside a DNS wire response!
 pub fn verify_response_rrsig(packet: &[u8], verifying_key: &VerifyingKey) -> Result<bool, &'static str> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as u32;
+    verify_response_rrsig_at(packet, verifying_key, now)
+}
+
+/// Deterministic variant of `verify_response_rrsig` checking `[inception, expiration]` at `now_secs`.
+pub fn verify_response_rrsig_at(
+    packet: &[u8],
+    verifying_key: &VerifyingKey,
+    now_secs: u32,
+) -> Result<bool, &'static str> {
     let resp = decode_response(packet)?;
     let rrsig = resp
         .answers
@@ -457,6 +471,9 @@ pub fn verify_response_rrsig(packet: &[u8], verifying_key: &VerifyingKey) -> Res
     let orig_ttl = u32::from_be_bytes([rd[4], rd[5], rd[6], rd[7]]);
     let expiration = u32::from_be_bytes([rd[8], rd[9], rd[10], rd[11]]);
     let inception = u32::from_be_bytes([rd[12], rd[13], rd[14], rd[15]]);
+    if now_secs < inception || now_secs > expiration {
+        return Ok(false);
+    }
     let key_tag = u16::from_be_bytes([rd[16], rd[17]]);
     let (signer_zone, sig_off) = decode_name(rd, 18)?;
     if sig_off + 64 != rd.len() {
