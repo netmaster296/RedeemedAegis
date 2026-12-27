@@ -64,6 +64,12 @@ impl NewnetIdentity {
     pub fn generate(service_name: impl Into<String>) -> Self {
         let mut secret = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut secret);
+        let id = Self::from_secret(service_name, secret);
+        aegis_asm::secure_zero(&mut secret);
+        id
+    }
+
+    pub fn from_secret(service_name: impl Into<String>, mut secret: [u8; 32]) -> Self {
         let inner = Identity::from_secret(secret);
         aegis_asm::secure_zero(&mut secret);
         let node_id = compute_node_id(&inner.ed_pub());

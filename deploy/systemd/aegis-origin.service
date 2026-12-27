@@ -1,0 +1,19 @@
+[Unit]
+Description=RedeemedAegis Hidden Origin Connector (Outbound-Only Zero-Trust Tunnel)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=aegis
+Group=aegis
+ExecStart=/usr/local/bin/aegis-origin --config /etc/redeemedaegis/aegis-origin.toml
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadOnlyPaths=/etc/redeemedaegis
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

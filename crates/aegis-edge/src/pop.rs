@@ -27,12 +27,17 @@ use aegis_tunnel::{
     CircuitBreaker, GossipAuth, GossipOp, MaglevRing, TunnelEdge, TunnelKeypair,
 };
 use aegis_waf::{
-    parse_http_request, CustomRule, ParseError, WafAction, WafEngine, WafMode,
+    parse_http_request, CustomRule, HttpRequest, ParseError, WafAction, WafEngine, WafMode,
 };
 use aegis_workers::{
     compile_script, CompiledWorker, WorkerOutcome, WorkerRequest, WorkerRuntime,
     DEFAULT_EDGE_WORKER_SCRIPT,
 };
+use rustls::{ServerConnection, StreamOwned};
+
+use crate::tls::TlsManager;
+
+const MAX_KEEPALIVE_REQS: usize = 256;
 
 #[derive(Clone, Debug)]
 pub struct SecurityEvent {
@@ -97,6 +102,7 @@ pub struct EdgePop {
     worker_short_circuits: Arc<AtomicU64>,
     latencies_us: Arc<Mutex<VecDeque<u64>>>,
     events: Arc<Mutex<VecDeque<SecurityEvent>>>,
+    tls_addrs: Mutex<Vec<SocketAddr>>,
     shutdown: Arc<AtomicBool>,
     threads: Mutex<Vec<thread::JoinHandle<()>>>,
 }
@@ -116,6 +122,39 @@ impl EdgePop {
         shield_cfg: ShieldConfig,
         trust_client_ip_headers: bool,
     ) -> std::io::Result<Arc<Self>> {
+        Self::spawn_with_binds(
+            pop_id,
+            node_id,
+            region,
+            http_bind,
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            tunnel_keypair,
+            allowed_origins,
+            pq_psk,
+            gossip_secret,
+            dns,
+            shield_cfg,
+            trust_client_ip_headers,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with_binds(
+        pop_id: impl Into<String>,
+        node_id: impl Into<String>,
+        region: impl Into<String>,
+        http_bind: SocketAddr,
+        tunnel_bind: SocketAddr,
+        gossip_bind: SocketAddr,
+        tunnel_keypair: TunnelKeypair,
+        allowed_origins: HashMap<String, [u8; 32]>,
+        pq_psk: [u8; 32],
+        gossip_secret: [u8; 32],
+        dns: Arc<DnsEngine>,
+        shield_cfg: ShieldConfig,
+        trust_client_ip_headers: bool,
+    ) -> std::io::Result<Arc<Self>> {
         let pop_id = pop_id.into();
         let node_id = node_id.into();
         let region = region.into();
@@ -123,12 +162,12 @@ impl EdgePop {
         let http_listener = TcpListener::bind(http_bind)?;
         let http_addr = http_listener.local_addr()?;
 
-        let gossip_sock = UdpSocket::bind("127.0.0.1:0")?;
+        let gossip_sock = UdpSocket::bind(gossip_bind)?;
         gossip_sock.set_read_timeout(Some(Duration::from_millis(50)))?;
         let gossip_addr = gossip_sock.local_addr()?;
 
         let tunnel = Arc::new(TunnelEdge::bind(
-            "127.0.0.1:0".parse().unwrap(),
+            tunnel_bind,
             tunnel_keypair,
             allowed_origins.clone(),
             pq_psk,
@@ -179,6 +218,7 @@ impl EdgePop {
             worker_short_circuits: Arc::new(AtomicU64::new(0)),
             latencies_us: Arc::new(Mutex::new(VecDeque::with_capacity(512))),
             events: Arc::new(Mutex::new(VecDeque::with_capacity(128))),
+            tls_addrs: Mutex::new(Vec::new()),
             shutdown: Arc::new(AtomicBool::new(false)),
             threads: Mutex::new(Vec::new()),
         });
@@ -265,6 +305,51 @@ impl EdgePop {
         self.trust_client_ip_headers.store(trust, Ordering::Relaxed);
     }
 
+    /// Attach a native **TLS 1.3 (`rustls`) HTTPS** listener (e.g. `:443`) to this
+    /// Edge PoP, serving the full WAF + DDoS + Workers + Cache + Zero-Trust Tunnel
+    /// pipeline with HTTP/1.1 Keep-Alive and automatic HSTS headers!
+    pub fn attach_tls_listener(
+        self: &Arc<Self>,
+        bind_addr: SocketAddr,
+        tls: Arc<TlsManager>,
+    ) -> std::io::Result<SocketAddr> {
+        let listener = TcpListener::bind(bind_addr)?;
+        let addr = listener.local_addr()?;
+        self.tls_addrs.lock().unwrap().push(addr);
+
+        let p = Arc::clone(self);
+        let t = thread::spawn(move || {
+            while !p.shutdown.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, peer)) => {
+                        if p.shutdown.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_nodelay(true);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                        let pop_c = Arc::clone(&p);
+                        let tls_cfg = tls.current_config();
+                        thread::spawn(move || {
+                            if let Ok(conn) = ServerConnection::new(tls_cfg) {
+                                let mut tls_stream = StreamOwned::new(conn, stream);
+                                pop_c.handle_stream(&mut tls_stream, peer, true);
+                            }
+                        });
+                    }
+                    Err(_) => {
+                        if p.shutdown.load(Ordering::Relaxed) {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        self.threads.lock().unwrap().push(t);
+        Ok(addr)
+    }
+
     pub fn recent_events(&self) -> Vec<SecurityEvent> {
         self.events.lock().unwrap().iter().cloned().collect()
     }
@@ -292,51 +377,85 @@ impl EdgePop {
     }
 
     fn handle_tcp_connection(&self, mut stream: TcpStream, peer: SocketAddr) {
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        self.handle_stream(&mut stream, peer, false);
+    }
 
+    /// Generic HTTP/1.1 Keep-Alive request loop supporting BOTH plaintext TCP
+    /// and native TLS 1.3 (`rustls::StreamOwned`) streams!
+    fn handle_stream<S: Read + Write>(&self, stream: &mut S, peer: SocketAddr, is_tls: bool) {
         let mut buf = Vec::with_capacity(4096);
         let mut tmp = [0u8; 4096];
-        let req = loop {
-            match parse_http_request(&buf) {
-                Ok((req, _)) => break req,
-                Err(ParseError::Incomplete) => match stream.read(&mut tmp) {
-                    Ok(0) => return,
-                    Ok(n) => {
-                        buf.extend_from_slice(&tmp[..n]);
-                        if buf.len() > 2 * 1024 * 1024 + 16384 {
-                            self.write_http(
-                                &mut stream,
-                                413,
-                                &[("Content-Type", "application/json")],
-                                b"{\"error\":\"payload_too_large\"}",
-                                CacheStatus::Bypass,
-                            );
-                            return;
-                        }
-                    }
-                    Err(_) => return,
-                },
-                Err(err) => {
-                    self.record_event(
-                        peer.ip(),
-                        "SMUGGLING_REJECT",
-                        format!("strict HTTP parser rejected: {err}"),
-                        "<raw>",
-                    );
-                    let body = format!("{{\"error\":\"http_protocol_violation\",\"reason\":\"{err}\"}}");
-                    self.write_http(
-                        &mut stream,
-                        400,
-                        &[("Content-Type", "application/json")],
-                        body.as_bytes(),
-                        CacheStatus::Bypass,
-                    );
-                    return;
-                }
-            }
-        };
 
+        for _ in 0..MAX_KEEPALIVE_REQS {
+            let req = loop {
+                match parse_http_request(&buf) {
+                    Ok((req, consumed)) => {
+                        buf.drain(..consumed);
+                        break req;
+                    }
+                    Err(ParseError::Incomplete) => match stream.read(&mut tmp) {
+                        Ok(0) => return,
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if buf.len() > 2 * 1024 * 1024 + 16384 {
+                                self.write_http(
+                                    stream,
+                                    413,
+                                    &[("Content-Type", "application/json")],
+                                    b"{\"error\":\"payload_too_large\"}",
+                                    CacheStatus::Bypass,
+                                    is_tls,
+                                    false,
+                                );
+                                return;
+                            }
+                        }
+                        Err(_) => return,
+                    },
+                    Err(err) => {
+                        self.record_event(
+                            peer.ip(),
+                            "SMUGGLING_REJECT",
+                            format!("strict HTTP parser rejected: {err}"),
+                            "<raw>",
+                        );
+                        let body = format!("{{\"error\":\"http_protocol_violation\",\"reason\":\"{err}\"}}");
+                        self.write_http(
+                            stream,
+                            400,
+                            &[("Content-Type", "application/json")],
+                            body.as_bytes(),
+                            CacheStatus::Bypass,
+                            is_tls,
+                            false,
+                        );
+                        return;
+                    }
+                }
+            };
+
+            let keep_alive = req.version == "HTTP/1.1"
+                && !req
+                    .header("connection")
+                    .is_some_and(|v| v.to_ascii_lowercase().contains("close"));
+
+            self.handle_single_request(stream, peer, &req, is_tls, keep_alive);
+            if !keep_alive {
+                break;
+            }
+        }
+    }
+
+    fn handle_single_request<S: Write>(
+        &self,
+        stream: &mut S,
+        peer: SocketAddr,
+        req: &HttpRequest,
+        is_tls: bool,
+        keep_alive: bool,
+    ) {
         let start = Instant::now();
         self.total_requests.fetch_add(1, Ordering::Relaxed);
 
@@ -355,15 +474,15 @@ impl EdgePop {
         if req.path == "/_aegis/health" {
             if self.is_healthy() {
                 let body = format!("{{\"pop\":\"{}\",\"region\":\"{}\",\"status\":\"ok\"}}", self.pop_id, self.region);
-                self.write_http(&mut stream, 200, &[("Content-Type", "application/json")], body.as_bytes(), CacheStatus::Bypass);
+                self.write_http(stream, 200, &[("Content-Type", "application/json")], body.as_bytes(), CacheStatus::Bypass, is_tls, keep_alive);
             } else {
-                self.write_http(&mut stream, 503, &[("Content-Type", "application/json")], b"{\"status\":\"drained\"}", CacheStatus::Bypass);
+                self.write_http(stream, 503, &[("Content-Type", "application/json")], b"{\"status\":\"drained\"}", CacheStatus::Bypass, is_tls, keep_alive);
             }
             return;
         }
 
         if !self.is_healthy() {
-            self.write_http(&mut stream, 503, &[("Content-Type", "application/json")], b"{\"error\":\"pop_draining\"}", CacheStatus::Bypass);
+            self.write_http(stream, 503, &[("Content-Type", "application/json")], b"{\"error\":\"pop_draining\"}", CacheStatus::Bypass, is_tls, keep_alive);
             return;
         }
 
@@ -372,7 +491,7 @@ impl EdgePop {
             match self.dns.handle_doh(&req.method, &req.query, &req.body, client_ip) {
                 Ok(wire) => {
                     self.write_http(
-                        &mut stream,
+                        stream,
                         200,
                         &[
                             ("Content-Type", "application/dns-message"),
@@ -380,11 +499,13 @@ impl EdgePop {
                         ],
                         &wire,
                         CacheStatus::Bypass,
+                        is_tls,
+                        keep_alive,
                     );
                 }
                 Err(e) => {
                     let msg = format!("{{\"error\":\"doh_error\",\"detail\":\"{e}\"}}");
-                    self.write_http(&mut stream, 400, &[("Content-Type", "application/json")], msg.as_bytes(), CacheStatus::Bypass);
+                    self.write_http(stream, 400, &[("Content-Type", "application/json")], msg.as_bytes(), CacheStatus::Bypass, is_tls, keep_alive);
                 }
             }
             self.record_latency(start.elapsed().as_micros() as u64);
@@ -409,7 +530,7 @@ impl EdgePop {
                 );
                 let html = challenge_html_page(&token, &req.raw_target);
                 self.write_http(
-                    &mut stream,
+                    stream,
                     403,
                     &[
                         ("Content-Type", "text/html; charset=utf-8"),
@@ -417,6 +538,8 @@ impl EdgePop {
                     ],
                     html.as_bytes(),
                     CacheStatus::Bypass,
+                    is_tls,
+                    keep_alive,
                 );
                 self.record_latency(start.elapsed().as_micros() as u64);
                 return;
@@ -426,7 +549,7 @@ impl EdgePop {
                 let retry = retry_after_secs.to_string();
                 let body = format!("{{\"error\":\"rate_limited\",\"scope\":\"{scope}\"}}");
                 self.write_http(
-                    &mut stream,
+                    stream,
                     429,
                     &[
                         ("Content-Type", "application/json"),
@@ -434,6 +557,8 @@ impl EdgePop {
                     ],
                     body.as_bytes(),
                     CacheStatus::Bypass,
+                    is_tls,
+                    keep_alive,
                 );
                 self.record_latency(start.elapsed().as_micros() as u64);
                 return;
@@ -446,14 +571,14 @@ impl EdgePop {
                     &req.path,
                 );
                 let body = format!("{{\"error\":\"l4_dropped\",\"reason\":\"{reason}\",\"ban_secs\":{ban_remaining_secs}}}");
-                self.write_http(&mut stream, 403, &[("Content-Type", "application/json")], body.as_bytes(), CacheStatus::Bypass);
+                self.write_http(stream, 403, &[("Content-Type", "application/json")], body.as_bytes(), CacheStatus::Bypass, is_tls, false);
                 self.record_latency(start.elapsed().as_micros() as u64);
                 return;
             }
         }
 
         // 4) AVX2-Accelerated WAF Inspection
-        let verdict = self.waf.inspect(&req, client_ip);
+        let verdict = self.waf.inspect(req, client_ip);
         if verdict.action == WafAction::Block {
             self.ddos.record_waf_strike(client_ip);
             let rules: Vec<String> = verdict.matches.iter().map(|m| m.rule_id.clone()).collect();
@@ -469,7 +594,7 @@ impl EdgePop {
                 self.pop_id, verdict.total_score, rules_csv
             );
             self.write_http(
-                &mut stream,
+                stream,
                 403,
                 &[
                     ("Content-Type", "application/json"),
@@ -478,6 +603,8 @@ impl EdgePop {
                 ],
                 body.as_bytes(),
                 CacheStatus::Bypass,
+                is_tls,
+                keep_alive,
             );
             self.record_latency(start.elapsed().as_micros() as u64);
             return;
@@ -506,7 +633,7 @@ impl EdgePop {
                     let gas_s = gas_used.to_string();
                     hdr_refs.push(("Content-Type", "application/json"));
                     hdr_refs.push(("X-Aegis-Worker-Gas", &gas_s));
-                    self.write_http(&mut stream, status, &hdr_refs, &body, CacheStatus::Bypass);
+                    self.write_http(stream, status, &hdr_refs, &body, CacheStatus::Bypass, is_tls, keep_alive);
                     self.record_latency(start.elapsed().as_micros() as u64);
                     return;
                 }
@@ -540,11 +667,13 @@ impl EdgePop {
                 Ok((cached, status_kind)) => {
                     if status_kind == CacheStatus::NotModified304 {
                         self.write_http(
-                            &mut stream,
+                            stream,
                             304,
                             &[("ETag", &cached.etag)],
                             &[],
                             status_kind,
+                            is_tls,
+                            keep_alive,
                         );
                     } else {
                         let mut combined: Vec<(String, String)> = cached.headers.clone();
@@ -557,12 +686,12 @@ impl EdgePop {
                             .map(|(k, v)| (k.as_str(), v.as_str()))
                             .collect();
                         let body_slice = if req.method == "HEAD" { &[][..] } else { &cached.body[..] };
-                        self.write_http(&mut stream, cached.status, &refs, body_slice, status_kind);
+                        self.write_http(stream, cached.status, &refs, body_slice, status_kind, is_tls, keep_alive);
                     }
                 }
                 Err(err) => {
                     let body = format!("{{\"error\":\"bad_gateway\",\"detail\":\"{err}\"}}");
-                    self.write_http(&mut stream, 502, &[("Content-Type", "application/json")], body.as_bytes(), CacheStatus::Bypass);
+                    self.write_http(stream, 502, &[("Content-Type", "application/json")], body.as_bytes(), CacheStatus::Bypass, is_tls, keep_alive);
                 }
             }
         } else {
@@ -570,11 +699,11 @@ impl EdgePop {
                 Ok((status, mut hdrs, body)) => {
                     hdrs.extend(worker_headers);
                     let refs: Vec<(&str, &str)> = hdrs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-                    self.write_http(&mut stream, status, &refs, &body, CacheStatus::Bypass);
+                    self.write_http(stream, status, &refs, &body, CacheStatus::Bypass, is_tls, keep_alive);
                 }
                 Err(err) => {
                     let body = format!("{{\"error\":\"bad_gateway\",\"detail\":\"{err}\"}}");
-                    self.write_http(&mut stream, 502, &[("Content-Type", "application/json")], body.as_bytes(), CacheStatus::Bypass);
+                    self.write_http(stream, 502, &[("Content-Type", "application/json")], body.as_bytes(), CacheStatus::Bypass, is_tls, keep_alive);
                 }
             }
         }
@@ -646,13 +775,15 @@ impl EdgePop {
         Err(last_err)
     }
 
-    fn write_http(
+    fn write_http<S: Write>(
         &self,
-        stream: &mut TcpStream,
+        stream: &mut S,
         status: u16,
         headers: &[(&str, &str)],
         body: &[u8],
         cache_status: CacheStatus,
+        is_tls: bool,
+        keep_alive: bool,
     ) {
         let reason = match status {
             200 => "OK",
@@ -667,8 +798,18 @@ impl EdgePop {
             503 => "Service Unavailable",
             _ => "OK",
         };
+        let conn_hdr = if keep_alive {
+            "Connection: keep-alive\r\nKeep-Alive: timeout=5, max=256\r\n"
+        } else {
+            "Connection: close\r\n"
+        };
+        let hsts_hdr = if is_tls {
+            "Strict-Transport-Security: max-age=31536000; includeSubDomains; preload\r\n"
+        } else {
+            ""
+        };
         let mut out = format!(
-            "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nX-Aegis-PoP: {} ({})\r\nX-Aegis-NodeId: {}\r\nX-Aegis-Cache: {}\r\nConnection: close\r\n",
+            "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nX-Aegis-PoP: {} ({})\r\nX-Aegis-NodeId: {}\r\nX-Aegis-Cache: {}\r\n{hsts_hdr}{conn_hdr}",
             body.len(),
             self.pop_id,
             self.region,
@@ -742,8 +883,11 @@ impl EdgePop {
 
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Relaxed);
-        // Unblock the blocking TcpListener::accept() immediately
+        // Unblock the blocking TcpListener::accept() on HTTP and all TLS listeners
         let _ = TcpStream::connect_timeout(&self.http_addr, Duration::from_millis(50));
+        for addr in self.tls_addrs.lock().unwrap().iter() {
+            let _ = TcpStream::connect_timeout(addr, Duration::from_millis(50));
+        }
         let threads = std::mem::take(&mut *self.threads.lock().unwrap());
         for t in threads {
             let _ = t.join();

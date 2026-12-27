@@ -11,9 +11,11 @@
 #![forbid(unsafe_code)]
 
 use std::net::{SocketAddr, UdpSocket};
+use std::path::Path;
 use std::time::Duration;
 
 use aegis_dns::{build_query, decode_response, QTYPE_A, QTYPE_RRSIG};
+use aegis_edge::config::init_site_bundle;
 use aegis_edge::http_client::http_request;
 
 fn main() {
@@ -64,6 +66,21 @@ fn main() {
             let healthy = args.get(3).expect("usage: aegis-ctl pop-toggle <pop_id> <true|false>");
             auth_post(&format!("/api/toggle-pop?id={id}&healthy={healthy}"));
         }
+        "init-site" => {
+            let domain = args.get(2).expect("usage: aegis-ctl init-site <domain> <edge_ip> <upstream_http> <out_dir>");
+            let edge_ip = args.get(3).map(|s| s.as_str()).unwrap_or("127.0.0.1");
+            let upstream = args.get(4).map(|s| s.as_str()).unwrap_or("http://127.0.0.1:3000");
+            let out_dir = args.get(5).map(|s| s.as_str()).unwrap_or("./site-config");
+            let bundle = init_site_bundle(domain, edge_ip, upstream, Path::new(out_dir))
+                .expect("init-site failed");
+            println!("Generated RedeemedAegis production bundle for {domain}:");
+            println!("  PoP Config     : {}", bundle.pop_config_path.display());
+            println!("  Origin Config  : {}", bundle.origin_config_path.display());
+            println!("  PoP NodeId     : {}", bundle.pop_node_id);
+            println!("  Origin NodeId  : {}", bundle.origin_node_id);
+            println!("  Dev TLS Cert   : {}", bundle.cert_pem_path.display());
+            println!("  Dev TLS Key    : {}", bundle.key_pem_path.display());
+        }
         "dns-query" => {
             let host = args.get(2).map(|s| s.as_str()).unwrap_or("app.aegis.local");
             let q = build_query(0x4242, host, QTYPE_A, true);
@@ -92,6 +109,7 @@ fn main() {
         }
         _ => {
             println!("aegis-ctl — Control CLI for RedeemedAegis: future-proof infrastructure");
+            println!("  aegis-ctl init-site <domain> [edge_ip] [upstream_http] [out_dir]");
             println!("  aegis-ctl status");
             println!("  AEGIS_ADMIN_TOKEN=<tok> aegis-ctl purge-all");
             println!("  AEGIS_ADMIN_TOKEN=<tok> aegis-ctl purge-tag <tag>");

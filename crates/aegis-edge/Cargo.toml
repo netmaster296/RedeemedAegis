@@ -27,3 +27,7 @@ aegis-tunnel = { workspace = true, default-features = false }
 aegis-workers = { workspace = true, default-features = false }
 rand = { workspace = true }
 hex = { workspace = true }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+rcgen = { workspace = true }
+ed25519-dalek = { workspace = true }

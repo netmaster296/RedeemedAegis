@@ -7,8 +7,8 @@ This document records the transparent, first-principles source-code security aud
 ## Executive Summary
 
 During internal adversarial review of v0.1, we identified **13 concrete weaknesses** (9 Data-in-Transit, 4 Data-at-Rest):
-- **12 of 13 weaknesses have been fully remediated in code** and locked down with automated regression tests (`cargo test --test security_audit_proofs`).
-- **1 residual local-dev constraint** (plaintext HTTP/1.1 between local client and `:8080` when no public CA/TLS certificate is provisioned at `$0` spend) is explicitly documented below with the exact production TLS 1.3 / `newnet` end-to-end mitigation path.
+- **All 13 of 13 weaknesses have now been remediated in code** (v0.1 hardened 12/13; v0.2 added native **`rustls` TLS 1.3 ingress + HSTS + `:80` ACME HTTP-01 responder + zero-downtime cert hot-reloading** in `aegis-pop`, closing `[T-10]`!).
+- Every remediation is locked down with automated proof tests in [`security_audit_proofs.rs`](../crates/aegis-edge/tests/security_audit_proofs.rs) and [`production_stack.rs`](../crates/aegis-edge/tests/production_stack.rs).
 
 ---
 
@@ -79,13 +79,15 @@ During internal adversarial review of v0.1, we identified **13 concrete weakness
 
 ---
 
-## Part C — Open Production Hardening Roadmap (Transparent Scope)
+## Part C — Client-to-Edge TLS 1.3 Closure & Future Bare-Metal Roadmap
 
-### [OPEN-01] Client-to-Edge TLS 1.3 Termination (Intentional `$0` Local Constraint)
-- **Current State:** On `127.0.0.1`, client browsers/curl connect to the Anycast front-door (`:8080`) via plaintext HTTP/1.1 so developers need zero domains, zero paid certificates, and zero self-signed browser trust warnings at `$0` spend. All origin-bound traffic (`AGT2` / `newnet` BBRv1) and inter-PoP gossip (`AGP2`) are fully encrypted.
-- **Production Requirement:** Before exposing `:443` on the public internet, terminate TLS 1.3 / QUIC at ingress (e.g., `rustls` + ACME Let's Encrypt automated cert issuance) or connect native `newnet` clients end-to-end.
-- **Additional Production Milestones:**
-  - Interactive **NIST ML-KEM-768/1024** encapsulation replacing static PQ-PSK seed distribution
-  - Linux **XDP/eBPF** NIC-level execution of `aegis-ddos` stateless cookies & Count-Min Sketch
-  - HSM-backed offline DNSSEC KSK + automated ZSK rotation
-  - Independent third-party cryptographic audit prior to holding regulated customer production data
+### [T-10] REMEDIATED IN v0.2 — Native TLS 1.3 (`rustls`) + ACME HTTP-01 + HSTS (`aegis-pop`, `tls.rs`)
+- **Initial State (v0.1):** Local loopback demo (`aegis-cluster`) served plaintext HTTP/1.1 on `127.0.0.1:8080` so developers needed zero certs locally.
+- **Remediation (v0.2):** Implemented native **`rustls` TLS 1.3** termination (`EdgePop::attach_tls_listener` + `TlsManager`) with automatic HSTS (`Strict-Transport-Security: max-age=31536000; includeSubDomains; preload`), zero-downtime PEM certificate hot-reloading, `:80` **ACME HTTP-01** challenge responder + `301` HTTPS redirector, and `rcgen` dev cert generation.
+- **Proof Test:** `production_tls13_keepalive_real_upstream_origin_and_acme_redirect` proves live TLS 1.3 negotiation, HSTS, 4 persistent HTTP/1.1 Keep-Alive requests on one TLS socket, and `:80` ACME/redirect behavior.
+
+### Remaining Bare-Metal / Enterprise Milestones
+- Interactive **NIST ML-KEM-768/1024** encapsulation replacing static PQ-PSK seed distribution
+- Linux **XDP/eBPF** NIC-level execution of `aegis-ddos` stateless cookies & Count-Min Sketch
+- HSM-backed offline DNSSEC KSK + automated ZSK rotation
+- Independent third-party cryptographic audit prior to holding regulated customer production data

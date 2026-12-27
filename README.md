@@ -44,6 +44,23 @@ cargo run --release --bin aegis-cluster -- --smoke-test
 cargo run --release --bin aegis-bench
 ```
 
+## Deploy for a Real Domain (e.g. `guerrillacite.com`)
+
+RedeemedAegis ships with standalone production binaries so you can serve a real public site with **native TLS 1.3 (`rustls`)**, **zero-downtime Let's Encrypt cert hot-reloading**, **HTTP/1.1 Keep-Alive**, **port `:80` ACME HTTP-01 + `301` HTTPS redirect**, and an **outbound-only `aegis-origin` connector** (a `cloudflared` replacement supporting both upstream HTTP reverse-proxying AND static site directories):
+
+```bash
+# 1. Generate persistent newnet keys, configs, DNS zone, and dev certs in one command:
+cargo run --release --bin aegis-ctl -- init-site guerrillacite.com <EDGE_IP> http://127.0.0.1:3000 ./site-bundle
+
+# 2. Run the production Edge PoP on your public VPS (:80, :443 TLS 1.3, :7443 UDP tunnel):
+cargo run --release --bin aegis-pop -- --config ./site-bundle/aegis-pop.toml
+
+# 3. Run the hidden outbound-only origin agent beside your real app (ZERO open inbound ports!):
+cargo run --release --bin aegis-origin -- --config ./site-bundle/aegis-origin.toml
+```
+
+See the complete step-by-step production playbook (including free Let's Encrypt setup, Docker, and hardened systemd units): **[`docs/SELF_HOSTING_GUERRILLACITE.md`](docs/SELF_HOSTING_GUERRILLACITE.md)**.
+
 ---
 
 ## Architecture at a Glance
@@ -124,7 +141,7 @@ Measured with `cargo run --release --bin aegis-bench` (`opt-level = 3`, `lto = "
 
 ## Security Transparency & Verification
 
-We believe community infrastructure earns trust by proving its own weaknesses first. Read our full self-audit of **13 Data-in-Transit and Data-at-Rest findings** (12 fixed & test-proven, 1 explicit local-TLS scope boundary) in [`docs/SECURITY_AUDIT.md`](docs/SECURITY_AUDIT.md), and run all verification suites locally:
+We believe community infrastructure earns trust by proving its own weaknesses first. Read our full self-audit of **13 Data-in-Transit and Data-at-Rest findings** (all 13 remediated & test-proven in v0.2, including native TLS 1.3!) in [`docs/SECURITY_AUDIT.md`](docs/SECURITY_AUDIT.md), and run all verification suites locally:
 
 ```bash
 # Default x86_64 inline-assembly build (all unit + E2E + security-audit proofs)
