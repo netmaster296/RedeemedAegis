@@ -1407,7 +1407,7 @@ fn outbound_udp_bind(target: SocketAddr) -> &'static str {
 /// UDP port, completes stateless cookie + Noise_IK + PQ-PSK handshake, and serves
 /// requests without EVER exposing an inbound TCP/UDP port!
 pub struct TunnelOriginHandle {
-    socket: Arc<Mutex<UdpSocket>>,
+    socket: Arc<RwLock<Arc<UdpSocket>>>,
     edge_addr: SocketAddr,
     sid: u32,
     cipher: Arc<Mutex<TunnelCipher>>,
@@ -1501,7 +1501,7 @@ impl TunnelOriginHandle {
         sock.set_read_timeout(Some(Duration::from_millis(40)))
             .map_err(|e| e.to_string())?;
 
-        let socket = Arc::new(Mutex::new(sock));
+        let socket = Arc::new(RwLock::new(Arc::new(sock)));
         let shutdown = Arc::new(AtomicBool::new(false));
         let sock_w = Arc::clone(&socket);
         let cipher_w = Arc::clone(&cipher);
@@ -1511,11 +1511,10 @@ impl TunnelOriginHandle {
             let mut rbuf = [0u8; 2048];
             let mut reasm = Reassembler::new();
             while !sd_w.load(Ordering::Relaxed) {
-                let recv_res = {
-                    let s = sock_w.lock().unwrap();
-                    s.recv_from(&mut rbuf)
-                };
-                let (n, peer) = match recv_res {
+                // Clone the Arc<UdpSocket> and release lock BEFORE blocking in recv_from
+                // (prevents Linux futex starvation during live socket migration!).
+                let cur_sock = Arc::clone(&sock_w.read().unwrap());
+                let (n, peer) = match cur_sock.recv_from(&mut rbuf) {
                     Ok(v) => v,
                     Err(ref e)
                         if e.kind() == std::io::ErrorKind::WouldBlock
@@ -1535,7 +1534,7 @@ impl TunnelOriginHandle {
                 match ptype {
                     PT_PATH_CHALLENGE => {
                         let reply = cipher_w.lock().unwrap().seal(sid, PT_PATH_RESPONSE, &pt);
-                        let _ = sock_w.lock().unwrap().send_to(&reply, peer);
+                        let _ = cur_sock.send_to(&reply, peer);
                     }
                     PT_DATA => {
                         if let Some(full) = reasm.feed(&pt) {
@@ -1545,7 +1544,7 @@ impl TunnelOriginHandle {
                                 let frags = split_fragments(resp.req_id, &wire);
                                 for f in frags {
                                     let pkt = cipher_w.lock().unwrap().seal(sid, PT_DATA, &f);
-                                    let _ = sock_w.lock().unwrap().send_to(&pkt, peer);
+                                    let _ = cur_sock.send_to(&pkt, peer);
                                 }
                             }
                         }
@@ -1568,18 +1567,20 @@ impl TunnelOriginHandle {
     /// Rebind to a fresh local UDP port and trigger live QUIC-style connection
     /// migration (`PATH_CHALLENGE` / `PATH_RESPONSE`) without dropping the session!
     pub fn migrate_local_socket(&self) -> Result<SocketAddr, String> {
-        let new_sock = UdpSocket::bind(outbound_udp_bind(self.edge_addr)).map_err(|e| e.to_string())?;
+        let new_sock = Arc::new(
+            UdpSocket::bind(outbound_udp_bind(self.edge_addr)).map_err(|e| e.to_string())?,
+        );
         new_sock
             .set_read_timeout(Some(Duration::from_millis(40)))
             .map_err(|e| e.to_string())?;
         let new_addr = new_sock.local_addr().map_err(|e| e.to_string())?;
         {
-            let mut guard = self.socket.lock().unwrap();
-            *guard = new_sock;
-            // Send an encrypted empty probe from the new socket so edge issues PATH_CHALLENGE
-            let probe = self.cipher.lock().unwrap().seal(self.sid, PT_DATA, &[]);
-            let _ = guard.send_to(&probe, self.edge_addr);
+            let mut guard = self.socket.write().unwrap();
+            *guard = Arc::clone(&new_sock);
         }
+        // Send an encrypted empty probe from the new socket so edge issues PATH_CHALLENGE
+        let probe = self.cipher.lock().unwrap().seal(self.sid, PT_DATA, &[]);
+        let _ = new_sock.send_to(&probe, self.edge_addr);
         Ok(new_addr)
     }
 
