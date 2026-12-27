@@ -23,7 +23,10 @@ use aegis_edge::http_client::http_request;
 use aegis_edge::origin_proxy::{forward_to_upstream_http, parse_upstream_target, serve_static_dir};
 use aegis_edge::pop::EdgePop;
 use aegis_edge::tls::{AcmeHttpRedirectServer, TlsManager};
-use aegis_tunnel::{NewnetIdentity, TunnelHttpRequest, TunnelKeypair, TunnelOriginHandle};
+use aegis_tunnel::{
+    NewnetIdentity, SupervisedOriginHandle, TunnelHttpRequest, TunnelHttpResponse, TunnelKeypair,
+    TunnelOriginHandle,
+};
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 
@@ -324,4 +327,114 @@ fn production_static_dir_server_and_persistent_guerrillacite_bundle() {
     assert!(verify_response_rrsig(&resp, &dns.verifying_key()).unwrap());
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn production_supervised_origin_auto_heals_after_pop_reboot() {
+    let pop_id = NewnetIdentity::generate("pop-reboot-test");
+    let origin_id = NewnetIdentity::generate("origin-reboot-test");
+    let pq_psk = [0x91u8; 32];
+    let gossip_secret = [0x92u8; 32];
+    let mut allowed = HashMap::new();
+    allowed.insert("origin-reboot-test".to_string(), origin_id.x25519_pub());
+
+    // Reserve a concrete local UDP port so PoP #2 can rebind the EXACT same port after PoP #1 dies
+    let probe_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let tunnel_port = probe_udp.local_addr().unwrap();
+    drop(probe_udp);
+
+    let dns = Arc::new(DnsEngine::new("guerrillacite.com"));
+
+    // 1) Boot EdgePoP #1
+    let pop1 = EdgePop::spawn_with_binds(
+        "pop-01",
+        &pop_id.node_id,
+        "us-east",
+        "127.0.0.1:0".parse().unwrap(),
+        tunnel_port,
+        "127.0.0.1:0".parse().unwrap(),
+        TunnelKeypair::from_newnet_identity(&pop_id),
+        allowed.clone(),
+        pq_psk,
+        gossip_secret,
+        Arc::clone(&dns),
+        ShieldConfig::default(),
+        false,
+    )
+    .unwrap();
+
+    // 2) Start SupervisedOriginHandle with fast 80ms heartbeats / 240ms timeout
+    let sup = SupervisedOriginHandle::spawn(
+        "origin-reboot-test",
+        tunnel_port,
+        TunnelKeypair::from_newnet_identity(&origin_id),
+        pop_id.x25519_pub(),
+        pq_psk,
+        Duration::from_millis(80),
+        Duration::from_millis(240),
+        false,
+        |req| TunnelHttpResponse {
+            req_id: req.req_id,
+            status: 200,
+            headers: vec![("Cache-Control".into(), "no-store".into())],
+            body: b"ALIVE-AFTER-REBOOT".to_vec(),
+        },
+    );
+
+    // Wait for initial handshake
+    for _ in 0..40 {
+        if sup.is_connected() && !pop1.tunnel.connected_origins().is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(sup.is_connected());
+
+    let r1 = http_request(pop1.http_addr, "GET", "/health-check", &[], &[]).unwrap();
+    assert_eq!(r1.status, 200);
+    assert_eq!(r1.body_text(), "ALIVE-AFTER-REBOOT");
+
+    // 3) Simulate hard Edge VPS REBOOT: completely kill PoP #1 (wiping all session state!)
+    pop1.shutdown();
+    drop(pop1);
+
+    // Wait > heartbeat timeout so supervisor detects dead PoP
+    thread::sleep(Duration::from_millis(320));
+
+    // 4) Boot fresh EdgePoP #2 on the EXACT same UDP tunnel port with the same persistent key!
+    let pop2 = EdgePop::spawn_with_binds(
+        "pop-01",
+        &pop_id.node_id,
+        "us-east",
+        "127.0.0.1:0".parse().unwrap(),
+        tunnel_port,
+        "127.0.0.1:0".parse().unwrap(),
+        TunnelKeypair::from_newnet_identity(&pop_id),
+        allowed,
+        pq_psk,
+        gossip_secret,
+        dns,
+        ShieldConfig::default(),
+        false,
+    )
+    .unwrap();
+
+    // Wait for SupervisedOriginHandle to automatically re-handshake WITHOUT manual restart!
+    for _ in 0..80 {
+        if sup.reconnect_count() >= 1 && !pop2.tunnel.connected_origins().is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        sup.reconnect_count() >= 1,
+        "SupervisedOriginHandle MUST auto-heal after Edge PoP reboot!"
+    );
+
+    let r2 = http_request(pop2.http_addr, "GET", "/after-reboot", &[], &[]).unwrap();
+    assert_eq!(r2.status, 200);
+    assert_eq!(r2.body_text(), "ALIVE-AFTER-REBOOT");
+
+    sup.stop();
+    pop2.shutdown();
 }

@@ -1,9 +1,11 @@
-//! `aegis-origin`: Outbound-Only Zero-Trust Origin Connector (`cloudflared` Competitor).
+//! `aegis-origin`: Self-Healing Outbound-Only Zero-Trust Origin Connector
+//! (`cloudflared` Competitor).
 //!
 //! Runs alongside your real web server or static website folder (e.g. `guerrillacite.com`).
 //! Opens **ZERO inbound ports** on the origin server — dials outbound over UDP to one
 //! or more `aegis-pop` nodes using mutually authenticated `newnet` identities,
-//! `Noise_IK`, forward-secret Hybrid PQ-PSK ratchets, and RFC 6479 anti-replay.
+//! `Noise_IK`, forward-secret Hybrid PQ-PSK ratchets, RFC 6479 anti-replay, and
+//! automatic encrypted `PT_PING`/`PT_PONG` heartbeat re-handshake supervision!
 //!
 //! Usage:
 //!   aegis-origin --config ./guerrillacite/aegis-origin.toml
@@ -18,7 +20,7 @@ use std::time::Duration;
 
 use aegis_edge::config::{decode_hex_32, load_or_create_identity, OriginConfig};
 use aegis_edge::origin_proxy::{forward_to_upstream_http, parse_upstream_target, serve_static_dir};
-use aegis_tunnel::{TunnelHttpRequest, TunnelHttpResponse, TunnelKeypair, TunnelOriginHandle};
+use aegis_tunnel::{SupervisedOriginHandle, TunnelHttpRequest, TunnelHttpResponse, TunnelKeypair};
 
 fn arg_val(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
@@ -60,12 +62,13 @@ fn main() {
         };
 
     println!("=========================================================================");
-    println!("  REDEEMEDAEGIS HIDDEN ORIGIN CONNECTOR (`aegis-origin`)");
+    println!("  REDEEMEDAEGIS SELF-HEALING HIDDEN ORIGIN CONNECTOR (`aegis-origin`)");
     println!("=========================================================================");
     println!("  Origin ID       : {}", cfg.origin_id);
     println!("  newnet NodeId   : {}", origin_ident.node_id);
     println!("  X25519 Pubkey   : {}", hex::encode(origin_ident.x25519_pub()));
     println!("  Inbound Ports   : ZERO (outbound-only Noise_IK + Forward PQ-PSK UDP)");
+    println!("  Watchdog        : Encrypted PT_PING every 2s / auto re-handshake at 6s");
     println!("=========================================================================");
 
     let mut handles = Vec::new();
@@ -82,31 +85,21 @@ fn main() {
         let edge_pub = decode_hex_32(pub_hex, "edge_public_key_hex").expect("edge pubkey");
         let h = Arc::clone(&handler);
 
-        // Retry outbound handshake until edge PoP is reachable
-        let conn = loop {
-            match TunnelOriginHandle::connect(
-                &cfg.origin_id,
-                edge_addr,
-                origin_kp.clone(),
-                edge_pub,
-                pq_psk,
-                {
-                    let hc = Arc::clone(&h);
-                    move |req| hc(req)
-                },
-            ) {
-                Ok(c) => break c,
-                Err(e) => {
-                    eprintln!("  [WAIT] Dialing edge PoP {edge_addr} failed ({e}); retrying in 2s...");
-                    thread::sleep(Duration::from_secs(2));
-                }
-            }
-        };
-        println!("  [CONNECTED] Encrypted Zero-Trust Tunnel established to PoP {edge_addr}");
-        handles.push(conn);
+        let sup = SupervisedOriginHandle::spawn(
+            &cfg.origin_id,
+            edge_addr,
+            origin_kp.clone(),
+            edge_pub,
+            pq_psk,
+            Duration::from_secs(2),
+            Duration::from_secs(6),
+            true,
+            move |req| h(req),
+        );
+        handles.push(sup);
     }
 
-    println!("Origin tunnel online. Press Ctrl+C to disconnect.");
+    println!("Supervised origin tunnels running (set-and-forget). Press Ctrl+C to stop.");
     loop {
         thread::sleep(Duration::from_secs(60));
     }

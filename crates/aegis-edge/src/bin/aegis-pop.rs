@@ -101,6 +101,7 @@ fn main() {
     )
     .expect("spawn EdgePop");
 
+    pop.set_access_logging(true);
     pop.waf.set_mode(cfg.parsed_waf_mode());
     for rule in cfg.parsed_custom_rules().expect("parse custom WAF rules") {
         pop.waf.add_custom_rule(rule);

@@ -88,6 +88,7 @@ pub struct EdgePop {
     pub gossip_addr: SocketAddr,
     pub healthy: Arc<AtomicBool>,
     pub trust_client_ip_headers: Arc<AtomicBool>,
+    pub access_logging: Arc<AtomicBool>,
     pub ddos: Arc<DdosShield>,
     pub waf: Arc<WafEngine>,
     pub kv: Arc<EdgeKvStore>,
@@ -204,6 +205,7 @@ impl EdgePop {
             gossip_addr,
             healthy: Arc::new(AtomicBool::new(true)),
             trust_client_ip_headers: Arc::new(AtomicBool::new(trust_client_ip_headers)),
+            access_logging: Arc::new(AtomicBool::new(false)),
             ddos: Arc::new(DdosShield::new(shield_cfg)),
             waf,
             kv,
@@ -305,6 +307,11 @@ impl EdgePop {
         self.trust_client_ip_headers.store(trust, Ordering::Relaxed);
     }
 
+    /// Enable structured stdout/journald access & security event logging for production daemons.
+    pub fn set_access_logging(&self, enabled: bool) {
+        self.access_logging.store(enabled, Ordering::Relaxed);
+    }
+
     /// Attach a native **TLS 1.3 (`rustls`) HTTPS** listener (e.g. `:443`) to this
     /// Edge PoP, serving the full WAF + DDoS + Workers + Cache + Zero-Trust Tunnel
     /// pipeline with HTTP/1.1 Keep-Alive and automatic HSTS headers!
@@ -355,6 +362,12 @@ impl EdgePop {
     }
 
     fn record_event(&self, client_ip: IpAddr, kind: &str, detail: String, path: &str) {
+        if self.access_logging.load(Ordering::Relaxed) {
+            println!(
+                "[SECURITY] pop={} kind={} ip={} path={} detail=\"{}\"",
+                self.pop_id, kind, client_ip, path, detail
+            );
+        }
         let mut q = self.events.lock().unwrap();
         if q.len() >= 100 {
             q.pop_front();
@@ -708,7 +721,19 @@ impl EdgePop {
             }
         }
 
-        self.record_latency(start.elapsed().as_micros() as u64);
+        let lat_us = start.elapsed().as_micros() as u64;
+        self.record_latency(lat_us);
+        if self.access_logging.load(Ordering::Relaxed) {
+            println!(
+                "[ACCESS] pop={} proto={} ip={} method={} path={} lat={}us",
+                self.pop_id,
+                if is_tls { "HTTPS" } else { "HTTP" },
+                client_ip,
+                req.method,
+                req.raw_target,
+                lat_us
+            );
+        }
     }
 
     fn fetch_from_hidden_origin(
@@ -883,6 +908,7 @@ impl EdgePop {
 
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Relaxed);
+        self.tunnel.signal_shutdown();
         // Unblock the blocking TcpListener::accept() on HTTP and all TLS listeners
         let _ = TcpStream::connect_timeout(&self.http_addr, Duration::from_millis(50));
         for addr in self.tls_addrs.lock().unwrap().iter() {

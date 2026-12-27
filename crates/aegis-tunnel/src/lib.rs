@@ -475,6 +475,8 @@ const PT_RESP: u8 = 0x04;
 const PT_DATA: u8 = 0x05;
 const PT_PATH_CHALLENGE: u8 = 0x06;
 const PT_PATH_RESPONSE: u8 = 0x07;
+const PT_PING: u8 = 0x08;
+const PT_PONG: u8 = 0x09;
 
 #[derive(Clone)]
 pub struct TunnelKeypair {
@@ -1203,7 +1205,7 @@ impl TunnelEdge {
                         let _ = sock_rx.send_to(&out, peer);
                         hs_rx.fetch_add(1, Ordering::Relaxed);
                     }
-                    PT_DATA | PT_PATH_RESPONSE => {
+                    PT_DATA | PT_PATH_RESPONSE | PT_PING => {
                         if n < 17 + 16 {
                             continue;
                         }
@@ -1239,7 +1241,11 @@ impl TunnelEdge {
                             }
                         }
 
-                        if pt_type == PT_DATA {
+                        if pt_type == PT_PING {
+                            let s_sid = s.sid;
+                            let pong = s.cipher.seal(s_sid, PT_PONG, &pt);
+                            let _ = sock_rx.send_to(&pong, peer);
+                        } else if pt_type == PT_DATA {
                             if let Some(full_msg) = s.reassembler.feed(&pt) {
                                 if let Ok(resp) = decode_resp(&full_msg) {
                                     let waiter = { wait_rx.lock().unwrap().remove(&resp.req_id) };
@@ -1367,11 +1373,33 @@ impl TunnelEdge {
         }
     }
 
+    pub fn signal_shutdown(&self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+    }
+
     pub fn stop(mut self) {
         self.shutdown.store(true, Ordering::Relaxed);
         if let Some(t) = self.rx_thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+impl Drop for TunnelEdge {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+        if let Some(t) = self.rx_thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn outbound_udp_bind(target: SocketAddr) -> &'static str {
+    match target {
+        SocketAddr::V4(v4) if v4.ip().is_loopback() => "127.0.0.1:0",
+        SocketAddr::V4(_) => "0.0.0.0:0",
+        SocketAddr::V6(v6) if v6.ip().is_loopback() => "[::1]:0",
+        SocketAddr::V6(_) => "[::]:0",
     }
 }
 
@@ -1400,21 +1428,31 @@ impl TunnelOriginHandle {
         H: Fn(TunnelHttpRequest) -> TunnelHttpResponse + Send + Sync + 'static,
     {
         let origin_id = origin_id.into();
-        let sock = UdpSocket::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        let sock = UdpSocket::bind(outbound_udp_bind(edge_addr)).map_err(|e| e.to_string())?;
         sock.set_read_timeout(Some(Duration::from_millis(500)))
             .map_err(|e| e.to_string())?;
 
-        // Step 1: Send >= 147B padded initiation to obtain stateless 16B cookie
+        // Step 1: Send >= 147B padded initiation to obtain stateless 16B cookie (retry up to 3x on UDP loss)
         let mut init_probe = vec![0u8; MIN_INIT_PACKET_LEN];
         init_probe[..4].copy_from_slice(TUNNEL_MAGIC);
         init_probe[4] = PT_INIT_NO_COOKIE;
-        sock.send_to(&init_probe, edge_addr)
-            .map_err(|e| e.to_string())?;
-
         let mut buf = [0u8; 2048];
-        let (n, _) = sock
-            .recv_from(&mut buf)
-            .map_err(|e| format!("cookie recv failed: {e}"))?;
+        let mut n = 0usize;
+        for attempt in 0..3 {
+            sock.send_to(&init_probe, edge_addr)
+                .map_err(|e| e.to_string())?;
+            match sock.recv_from(&mut buf) {
+                Ok((got, _)) => {
+                    n = got;
+                    break;
+                }
+                Err(e) if attempt < 2 => {
+                    let _ = e;
+                    continue;
+                }
+                Err(e) => return Err(format!("cookie recv failed: {e}")),
+            }
+        }
         if n < 21 || &buf[..4] != TUNNEL_MAGIC || buf[4] != PT_COOKIE_REPLY {
             return Err("invalid cookie reply".into());
         }
@@ -1530,7 +1568,7 @@ impl TunnelOriginHandle {
     /// Rebind to a fresh local UDP port and trigger live QUIC-style connection
     /// migration (`PATH_CHALLENGE` / `PATH_RESPONSE`) without dropping the session!
     pub fn migrate_local_socket(&self) -> Result<SocketAddr, String> {
-        let new_sock = UdpSocket::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        let new_sock = UdpSocket::bind(outbound_udp_bind(self.edge_addr)).map_err(|e| e.to_string())?;
         new_sock
             .set_read_timeout(Some(Duration::from_millis(40)))
             .map_err(|e| e.to_string())?;
@@ -1543,6 +1581,235 @@ impl TunnelOriginHandle {
             let _ = guard.send_to(&probe, self.edge_addr);
         }
         Ok(new_addr)
+    }
+
+    pub fn stop(mut self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+        if let Some(w) = self.worker.take() {
+            let _ = w.join();
+        }
+    }
+}
+
+/// Self-healing, heartbeat-supervised outbound origin connector for production.
+///
+/// Sends periodic encrypted `PT_PING` heartbeats over the tunnel; if the Edge PoP
+/// reboots or drops the session (`PT_PONG` times out), automatically performs a
+/// fresh stateless cookie + `Noise_IK` + Forward PQ-PSK handshake without manual
+/// intervention!
+pub struct SupervisedOriginHandle {
+    connected: Arc<AtomicBool>,
+    reconnects: Arc<AtomicU64>,
+    shutdown: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+fn perform_origin_handshake(
+    origin_id: &str,
+    edge_addr: SocketAddr,
+    origin_keypair: &TunnelKeypair,
+    edge_public_key: &[u8; 32],
+    pq_psk: &[u8; 32],
+) -> Result<(UdpSocket, u32, TunnelCipher), String> {
+    let sock = UdpSocket::bind(outbound_udp_bind(edge_addr)).map_err(|e| e.to_string())?;
+    sock.set_read_timeout(Some(Duration::from_millis(400)))
+        .map_err(|e| e.to_string())?;
+
+    let mut init_probe = vec![0u8; MIN_INIT_PACKET_LEN];
+    init_probe[..4].copy_from_slice(TUNNEL_MAGIC);
+    init_probe[4] = PT_INIT_NO_COOKIE;
+    sock.send_to(&init_probe, edge_addr).map_err(|e| e.to_string())?;
+
+    let mut buf = [0u8; 2048];
+    let (n, _) = sock
+        .recv_from(&mut buf)
+        .map_err(|e| format!("cookie recv failed: {e}"))?;
+    if n < 21 || &buf[..4] != TUNNEL_MAGIC || buf[4] != PT_COOKIE_REPLY {
+        return Err("invalid cookie reply".into());
+    }
+    let mut cookie = [0u8; 16];
+    cookie.copy_from_slice(&buf[5..21]);
+
+    let mut hs = snow::Builder::new(NOISE_PATTERN.parse().unwrap())
+        .local_private_key(&origin_keypair.private)
+        .map_err(|e| format!("noise local key: {e}"))?
+        .remote_public_key(edge_public_key)
+        .map_err(|e| format!("noise remote key: {e}"))?
+        .build_initiator()
+        .map_err(|e| format!("noise build: {e}"))?;
+    let mut noise_msg = [0u8; 512];
+    let mlen = hs
+        .write_message(origin_id.as_bytes(), &mut noise_msg)
+        .map_err(|e| format!("noise write: {e}"))?;
+    let mut pkt2 = Vec::with_capacity(21 + mlen);
+    pkt2.extend_from_slice(TUNNEL_MAGIC);
+    pkt2.push(PT_INIT_WITH_COOKIE);
+    pkt2.extend_from_slice(&cookie);
+    pkt2.extend_from_slice(&noise_msg[..mlen]);
+    sock.send_to(&pkt2, edge_addr).map_err(|e| e.to_string())?;
+
+    let (n2, _) = sock
+        .recv_from(&mut buf)
+        .map_err(|e| format!("resp recv failed: {e}"))?;
+    if n2 < 6 || &buf[..4] != TUNNEL_MAGIC || buf[4] != PT_RESP {
+        return Err("invalid handshake response".into());
+    }
+    let mut sid_payload = [0u8; 64];
+    let plen = hs
+        .read_message(&buf[5..n2], &mut sid_payload)
+        .map_err(|e| format!("noise resp decrypt: {e}"))?;
+    if plen != 4 {
+        return Err("unexpected sid payload len".into());
+    }
+    let sid = u32::from_le_bytes(sid_payload[..4].try_into().unwrap());
+    let (mut k1, mut k2) = hs.dangerously_get_raw_split();
+    let cipher = TunnelCipher::new(&k1, &k2, pq_psk, true);
+    secure_zero(&mut k1);
+    secure_zero(&mut k2);
+    sock.set_read_timeout(Some(Duration::from_millis(25)))
+        .map_err(|e| e.to_string())?;
+    Ok((sock, sid, cipher))
+}
+
+impl SupervisedOriginHandle {
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn<H>(
+        origin_id: impl Into<String>,
+        edge_addr: SocketAddr,
+        origin_keypair: TunnelKeypair,
+        edge_public_key: [u8; 32],
+        pq_psk: [u8; 32],
+        heartbeat_interval: Duration,
+        heartbeat_timeout: Duration,
+        log_events: bool,
+        handler: H,
+    ) -> Self
+    where
+        H: Fn(TunnelHttpRequest) -> TunnelHttpResponse + Send + Sync + 'static,
+    {
+        let origin_id = origin_id.into();
+        let connected = Arc::new(AtomicBool::new(false));
+        let reconnects = Arc::new(AtomicU64::new(0));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let conn_w = Arc::clone(&connected);
+        let recon_w = Arc::clone(&reconnects);
+        let sd_w = Arc::clone(&shutdown);
+        let handler = Arc::new(handler);
+
+        let worker = thread::spawn(move || {
+            let mut has_connected_once = false;
+            let mut rbuf = [0u8; 2048];
+
+            while !sd_w.load(Ordering::Relaxed) {
+                let (sock, sid, mut cipher) = match perform_origin_handshake(
+                    &origin_id,
+                    edge_addr,
+                    &origin_keypair,
+                    &edge_public_key,
+                    &pq_psk,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        conn_w.store(false, Ordering::Relaxed);
+                        if log_events {
+                            eprintln!("[ORIGIN] Handshake to {edge_addr} failed ({e}); retrying...");
+                        }
+                        thread::sleep(heartbeat_interval.min(Duration::from_secs(1)));
+                        continue;
+                    }
+                };
+
+                if has_connected_once {
+                    let rc = recon_w.fetch_add(1, Ordering::Relaxed) + 1;
+                    if log_events {
+                        println!("[ORIGIN] Self-healed tunnel to {edge_addr} (sid={sid}, reconnect #{rc})");
+                    }
+                } else {
+                    has_connected_once = true;
+                    if log_events {
+                        println!("[ORIGIN] Connected encrypted tunnel to {edge_addr} (sid={sid})");
+                    }
+                }
+                conn_w.store(true, Ordering::Relaxed);
+
+                let mut reasm = Reassembler::new();
+                let mut last_pong = Instant::now();
+                let mut last_ping = Instant::now();
+                let mut ping_seq: u64 = 1;
+
+                while !sd_w.load(Ordering::Relaxed) {
+                    if last_ping.elapsed() >= heartbeat_interval {
+                        let ping = cipher.seal(sid, PT_PING, &ping_seq.to_le_bytes());
+                        ping_seq += 1;
+                        let _ = sock.send_to(&ping, edge_addr);
+                        last_ping = Instant::now();
+                    }
+                    if last_pong.elapsed() >= heartbeat_timeout {
+                        conn_w.store(false, Ordering::Relaxed);
+                        if log_events {
+                            eprintln!("[ORIGIN] Heartbeat timeout ({edge_addr}) — PoP rebooted or unreachable; re-handshaking...");
+                        }
+                        break;
+                    }
+
+                    match sock.recv_from(&mut rbuf) {
+                        Ok((n, peer)) => {
+                            let Ok((ptype, rsid, _, pt)) = cipher.open(&rbuf[..n]) else {
+                                continue;
+                            };
+                            if rsid != sid {
+                                continue;
+                            }
+                            last_pong = Instant::now();
+                            match ptype {
+                                PT_PONG => {}
+                                PT_PATH_CHALLENGE => {
+                                    let reply = cipher.seal(sid, PT_PATH_RESPONSE, &pt);
+                                    let _ = sock.send_to(&reply, peer);
+                                }
+                                PT_DATA => {
+                                    if let Some(full) = reasm.feed(&pt) {
+                                        if let Ok(req) = decode_req(&full) {
+                                            let resp = handler(req);
+                                            let wire = encode_resp(&resp);
+                                            let frags = split_fragments(resp.req_id, &wire);
+                                            for f in frags {
+                                                let pkt = cipher.seal(sid, PT_DATA, &f);
+                                                let _ = sock.send_to(&pkt, peer);
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        Err(ref e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                || e.kind() == std::io::ErrorKind::TimedOut => {}
+                        Err(_) => {
+                            conn_w.store(false, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        Self {
+            connected,
+            reconnects,
+            shutdown,
+            worker: Some(worker),
+        }
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Relaxed)
+    }
+
+    pub fn reconnect_count(&self) -> u64 {
+        self.reconnects.load(Ordering::Relaxed)
     }
 
     pub fn stop(mut self) {
