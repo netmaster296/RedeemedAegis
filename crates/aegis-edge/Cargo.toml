@@ -1,0 +1,29 @@
+[package]
+name = "aegis-edge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unified hypersecure multi-PoP Edge Cloud (Cloudflare competitor) running 100% locally on 127.0.0.1 at $0 spend: Anycast Maglev, AVX2 WAF, DDoS shield, Edge Cache/KV, Workers VM, DNS/DoH/DNSSEC, Noise_IK+PQ-PSK Origin Tunnels, and live NOC Dashboard."
+
+[features]
+default = ["asm-accel"]
+asm-accel = [
+    "aegis-asm/asm-accel",
+    "aegis-ddos/asm-accel",
+    "aegis-waf/asm-accel",
+    "aegis-kv/asm-accel",
+    "aegis-dns/asm-accel",
+    "aegis-tunnel/asm-accel",
+    "aegis-workers/asm-accel",
+]
+
+[dependencies]
+aegis-asm = { workspace = true, default-features = false }
+aegis-ddos = { workspace = true, default-features = false }
+aegis-waf = { workspace = true, default-features = false }
+aegis-kv = { workspace = true, default-features = false }
+aegis-dns = { workspace = true, default-features = false }
+aegis-tunnel = { workspace = true, default-features = false }
+aegis-workers = { workspace = true, default-features = false }
+rand = { workspace = true }
+hex = { workspace = true }

@@ -1,0 +1,17 @@
+[package]
+name = "aegis-ddos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Stateless L3/L4 cookie defense, lock-free Count-Min Sketch, hierarchical token buckets, and L7 cryptographic bot mitigation for Aegis-Edge."
+
+[features]
+default = ["asm-accel"]
+asm-accel = ["aegis-asm/asm-accel"]
+
+[dependencies]
+aegis-asm = { workspace = true, default-features = false }
+hmac = { workspace = true }
+sha2 = { workspace = true }
+rand = { workspace = true }
+hex = { workspace = true }

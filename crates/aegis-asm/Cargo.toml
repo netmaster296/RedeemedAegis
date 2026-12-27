@@ -1,0 +1,13 @@
+[package]
+name = "aegis-asm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Hand-written x86_64 inline-assembly hot-path kernels for Aegis-Edge (AVX2 HTTP/WAF scan, M127 Wegman-Carter MAC, SSE4.2 CRC32C, AVX2 2x-ChaCha20, BSF bitmap, CT-eq, secure_zero, RDTSC)."
+
+[features]
+default = ["asm-accel"]
+asm-accel = []
+
+[dependencies]
+hex = { workspace = true }

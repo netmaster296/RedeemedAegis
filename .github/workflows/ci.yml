@@ -1,0 +1,35 @@
+name: RedeemedAegis CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Build, Test & Live Smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, windows-latest ]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test workspace (default x86_64 asm-accel)
+        run: cargo test --workspace
+
+      - name: Test workspace (--no-default-features pure-safe forbid(unsafe_code))
+        run: cargo test --workspace --no-default-features
+
+      - name: Run release 3-PoP live cluster smoke test
+        run: cargo run --release --bin aegis-cluster -- --smoke-test

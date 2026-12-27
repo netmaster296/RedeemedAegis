@@ -1,0 +1,8 @@
+/target/
+**/*.rs.bk
+*.key
+*.lds
+*.snap
+*.log
+.DS_Store
+Thumbs.db

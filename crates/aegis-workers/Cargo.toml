@@ -1,0 +1,17 @@
+[package]
+name = "aegis-workers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency sandboxed Edge Compute bytecode VM and AegisScript compiler with deterministic instruction gas metering, memory limits, and Edge KV bindings."
+
+[features]
+default = ["asm-accel"]
+asm-accel = ["aegis-asm/asm-accel", "aegis-kv/asm-accel"]
+
+[dependencies]
+aegis-asm = { workspace = true, default-features = false }
+aegis-kv = { workspace = true, default-features = false }
+hmac = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }

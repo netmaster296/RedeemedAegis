@@ -1,0 +1,728 @@
+//! Complete Edge Point-of-Presence (PoP) Node.
+//!
+//! Each PoP runs completely independently on `127.0.0.1` with:
+//! - HTTP/1.1 + DoH (RFC 8484) TCP server
+//! - Multi-layer DDoS & Bot Shield (`aegis-ddos`)
+//! - AVX2-Accelerated Anti-Smuggling WAF (`aegis-waf`)
+//! - Sandboxed Gas-Metered Edge Workers VM (`aegis-workers`)
+//! - Tiered Edge Cache with Singleflight Coalescing (`aegis-kv`)
+//! - Sharded Optimistic-CAS Edge KV Store (`aegis-kv`)
+//! - Zero-Trust Outbound-Only Origin Tunnel (`aegis-tunnel`) + Circuit Breakers
+//! - Wegman-Carter M127 Authenticated Control-Plane Gossip Listener
+
+#![forbid(unsafe_code)]
+
+use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use aegis_ddos::{challenge_html_page, DdosShield, ShieldConfig, ShieldDecision};
+use aegis_dns::DnsEngine;
+use aegis_kv::{cache_key, CacheStatus, EdgeCache, EdgeKvStore};
+use aegis_tunnel::{
+    CircuitBreaker, GossipAuth, GossipOp, MaglevRing, TunnelEdge, TunnelKeypair,
+};
+use aegis_waf::{
+    parse_http_request, CustomRule, ParseError, WafAction, WafEngine, WafMode,
+};
+use aegis_workers::{
+    compile_script, CompiledWorker, WorkerOutcome, WorkerRequest, WorkerRuntime,
+    DEFAULT_EDGE_WORKER_SCRIPT,
+};
+
+#[derive(Clone, Debug)]
+pub struct SecurityEvent {
+    pub pop_id: String,
+    pub client_ip: String,
+    pub kind: String,
+    pub detail: String,
+    pub path: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct PopTelemetry {
+    pub pop_id: String,
+    pub region: String,
+    pub healthy: bool,
+    pub http_addr: SocketAddr,
+    pub tunnel_addr: SocketAddr,
+    pub gossip_addr: SocketAddr,
+    pub total_requests: u64,
+    pub origin_fetches: u64,
+    pub worker_short_circuits: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub cache_coalesced: u64,
+    pub cache_entries: usize,
+    pub cache_purges: u64,
+    pub waf_blocked: u64,
+    pub waf_fast_path: u64,
+    pub ddos_challenged: u64,
+    pub ddos_rate_limited: u64,
+    pub ddos_l4_dropped: u64,
+    pub gossip_verified: u64,
+    pub gossip_rejected: u64,
+    pub tunnel_origins: Vec<String>,
+    pub tunnel_rotations: u64,
+    pub tunnel_migrations: u64,
+    pub p50_us: u64,
+    pub p99_us: u64,
+}
+
+pub struct EdgePop {
+    pub pop_id: String,
+    pub region: String,
+    pub http_addr: SocketAddr,
+    pub gossip_addr: SocketAddr,
+    pub healthy: Arc<AtomicBool>,
+    pub ddos: Arc<DdosShield>,
+    pub waf: Arc<WafEngine>,
+    pub kv: Arc<EdgeKvStore>,
+    pub cache: Arc<EdgeCache>,
+    pub dns: Arc<DnsEngine>,
+    pub tunnel: Arc<TunnelEdge>,
+    pub gossip_auth: Arc<GossipAuth>,
+    worker: Arc<RwLock<CompiledWorker>>,
+    origin_breakers: Arc<RwLock<HashMap<String, Arc<CircuitBreaker>>>>,
+    total_requests: Arc<AtomicU64>,
+    origin_fetches: Arc<AtomicU64>,
+    worker_short_circuits: Arc<AtomicU64>,
+    latencies_us: Arc<Mutex<VecDeque<u64>>>,
+    events: Arc<Mutex<VecDeque<SecurityEvent>>>,
+    shutdown: Arc<AtomicBool>,
+    threads: Mutex<Vec<thread::JoinHandle<()>>>,
+}
+
+impl EdgePop {
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn(
+        pop_id: impl Into<String>,
+        region: impl Into<String>,
+        http_bind: SocketAddr,
+        tunnel_keypair: TunnelKeypair,
+        allowed_origins: HashMap<String, [u8; 32]>,
+        pq_psk: [u8; 32],
+        gossip_secret: [u8; 32],
+        dns: Arc<DnsEngine>,
+        shield_cfg: ShieldConfig,
+    ) -> std::io::Result<Arc<Self>> {
+        let pop_id = pop_id.into();
+        let region = region.into();
+
+        let http_listener = TcpListener::bind(http_bind)?;
+        let http_addr = http_listener.local_addr()?;
+
+        let gossip_sock = UdpSocket::bind("127.0.0.1:0")?;
+        gossip_sock.set_read_timeout(Some(Duration::from_millis(50)))?;
+        let gossip_addr = gossip_sock.local_addr()?;
+
+        let tunnel = Arc::new(TunnelEdge::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            tunnel_keypair,
+            allowed_origins.clone(),
+            pq_psk,
+        )?);
+
+        let mut breakers = HashMap::new();
+        for oid in allowed_origins.keys() {
+            breakers.insert(
+                oid.clone(),
+                Arc::new(CircuitBreaker::new(3, Duration::from_secs(5))),
+            );
+        }
+
+        let kv = Arc::new(EdgeKvStore::new());
+        kv.put("edge:banner", b"RedeemedAegis: future-proof infrastructure".to_vec(), None);
+        kv.put("canary:target", b"v1".to_vec(), None);
+
+        let waf = Arc::new(WafEngine::new(WafMode::Enforce));
+        if let Ok(rule) = CustomRule::parse(
+            "AEGIS-DSL-ADMIN",
+            "http.path starts_with \"/internal-admin\" and not ip.src in 10.0.0.0/8 -> block",
+        ) {
+            waf.add_custom_rule(rule);
+        }
+
+        let compiled = compile_script("default-edge-worker", DEFAULT_EDGE_WORKER_SCRIPT)
+            .expect("built-in worker compiles");
+
+        let pop = Arc::new(Self {
+            pop_id,
+            region,
+            http_addr,
+            gossip_addr,
+            healthy: Arc::new(AtomicBool::new(true)),
+            ddos: Arc::new(DdosShield::new(shield_cfg)),
+            waf,
+            kv,
+            cache: Arc::new(EdgeCache::new(60, 4096)),
+            dns,
+            tunnel,
+            gossip_auth: Arc::new(GossipAuth::new(gossip_secret)),
+            worker: Arc::new(RwLock::new(compiled)),
+            origin_breakers: Arc::new(RwLock::new(breakers)),
+            total_requests: Arc::new(AtomicU64::new(0)),
+            origin_fetches: Arc::new(AtomicU64::new(0)),
+            worker_short_circuits: Arc::new(AtomicU64::new(0)),
+            latencies_us: Arc::new(Mutex::new(VecDeque::with_capacity(512))),
+            events: Arc::new(Mutex::new(VecDeque::with_capacity(128))),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            threads: Mutex::new(Vec::new()),
+        });
+
+        // 1) Authenticated Wegman-Carter M127 Gossip UDP Receiver
+        {
+            let p = Arc::clone(&pop);
+            let t = thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while !p.shutdown.load(Ordering::Relaxed) {
+                    match gossip_sock.recv_from(&mut buf) {
+                        Ok((n, _)) => {
+                            if let Ok(msg) = p.gossip_auth.verify_and_decode(&buf[..n]) {
+                                match msg.op {
+                                    GossipOp::PurgeUrl(u) => { p.cache.purge_url(&u); }
+                                    GossipOp::PurgePrefix(pfx) => { p.cache.purge_prefix(&pfx); }
+                                    GossipOp::PurgeTag(tag) => { p.cache.purge_tag(&tag); }
+                                    GossipOp::PurgeAll => { p.cache.purge_all(); }
+                                    GossipOp::SetWafMode(m) => {
+                                        let mode = match m.to_ascii_lowercase().as_str() {
+                                            "monitor" => WafMode::Monitor,
+                                            "paranoid" => WafMode::Paranoid,
+                                            _ => WafMode::Enforce,
+                                        };
+                                        p.waf.set_mode(mode);
+                                    }
+                                    GossipOp::KvPut { key, value } => {
+                                        p.kv.put(key, value, None);
+                                    }
+                                }
+                            }
+                        }
+                        Err(ref e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                || e.kind() == std::io::ErrorKind::TimedOut => {}
+                        Err(_) => break,
+                    }
+                }
+            });
+            pop.threads.lock().unwrap().push(t);
+        }
+
+        // 2) HTTP/1.1 + DoH Edge Accept Loop (blocking accept for <10us wakeup;
+        //    shutdown() performs a wakeup connect to unblock cleanly)
+        {
+            let p = Arc::clone(&pop);
+            let t = thread::spawn(move || {
+                while !p.shutdown.load(Ordering::Relaxed) {
+                    match http_listener.accept() {
+                        Ok((stream, peer)) => {
+                            if p.shutdown.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_nodelay(true);
+                            let pop_c = Arc::clone(&p);
+                            thread::spawn(move || {
+                                pop_c.handle_tcp_connection(stream, peer);
+                            });
+                        }
+                        Err(_) => {
+                            if p.shutdown.load(Ordering::Relaxed) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+            pop.threads.lock().unwrap().push(t);
+        }
+
+        Ok(pop)
+    }
+
+    pub fn set_healthy(&self, healthy: bool) {
+        self.healthy.store(healthy, Ordering::Relaxed);
+    }
+
+    pub fn is_healthy(&self) -> bool {
+        self.healthy.load(Ordering::Relaxed)
+    }
+
+    pub fn recent_events(&self) -> Vec<SecurityEvent> {
+        self.events.lock().unwrap().iter().cloned().collect()
+    }
+
+    fn record_event(&self, client_ip: IpAddr, kind: &str, detail: String, path: &str) {
+        let mut q = self.events.lock().unwrap();
+        if q.len() >= 100 {
+            q.pop_front();
+        }
+        q.push_back(SecurityEvent {
+            pop_id: self.pop_id.clone(),
+            client_ip: client_ip.to_string(),
+            kind: kind.to_string(),
+            detail,
+            path: path.to_string(),
+        });
+    }
+
+    fn record_latency(&self, us: u64) {
+        let mut q = self.latencies_us.lock().unwrap();
+        if q.len() >= 512 {
+            q.pop_front();
+        }
+        q.push_back(us);
+    }
+
+    fn handle_tcp_connection(&self, mut stream: TcpStream, peer: SocketAddr) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+
+        let mut buf = Vec::with_capacity(4096);
+        let mut tmp = [0u8; 4096];
+        let req = loop {
+            match parse_http_request(&buf) {
+                Ok((req, _)) => break req,
+                Err(ParseError::Incomplete) => match stream.read(&mut tmp) {
+                    Ok(0) => return,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.len() > 2 * 1024 * 1024 + 16384 {
+                            self.write_http(
+                                &mut stream,
+                                413,
+                                &[("Content-Type", "application/json")],
+                                b"{\"error\":\"payload_too_large\"}",
+                                CacheStatus::Bypass,
+                            );
+                            return;
+                        }
+                    }
+                    Err(_) => return,
+                },
+                Err(err) => {
+                    self.record_event(
+                        peer.ip(),
+                        "SMUGGLING_REJECT",
+                        format!("strict HTTP parser rejected: {err}"),
+                        "<raw>",
+                    );
+                    let body = format!("{{\"error\":\"http_protocol_violation\",\"reason\":\"{err}\"}}");
+                    self.write_http(
+                        &mut stream,
+                        400,
+                        &[("Content-Type", "application/json")],
+                        body.as_bytes(),
+                        CacheStatus::Bypass,
+                    );
+                    return;
+                }
+            }
+        };
+
+        let start = Instant::now();
+        self.total_requests.fetch_add(1, Ordering::Relaxed);
+
+        // Allow simulated client IP header in local loopback testing
+        let client_ip = req
+            .header("x-aegis-client-ip")
+            .and_then(|s| s.parse::<IpAddr>().ok())
+            .unwrap_or_else(|| peer.ip());
+
+        // 1) Internal PoP Health Check (used by Maglev Anycast Front-Door)
+        if req.path == "/_aegis/health" {
+            if self.is_healthy() {
+                let body = format!("{{\"pop\":\"{}\",\"region\":\"{}\",\"status\":\"ok\"}}", self.pop_id, self.region);
+                self.write_http(&mut stream, 200, &[("Content-Type", "application/json")], body.as_bytes(), CacheStatus::Bypass);
+            } else {
+                self.write_http(&mut stream, 503, &[("Content-Type", "application/json")], b"{\"status\":\"drained\"}", CacheStatus::Bypass);
+            }
+            return;
+        }
+
+        if !self.is_healthy() {
+            self.write_http(&mut stream, 503, &[("Content-Type", "application/json")], b"{\"error\":\"pop_draining\"}", CacheStatus::Bypass);
+            return;
+        }
+
+        // 2) DNS-over-HTTPS (RFC 8484) directly at the edge
+        if req.path == "/dns-query" {
+            match self.dns.handle_doh(&req.method, &req.query, &req.body, client_ip) {
+                Ok(wire) => {
+                    self.write_http(
+                        &mut stream,
+                        200,
+                        &[
+                            ("Content-Type", "application/dns-message"),
+                            ("Cache-Control", "no-store"),
+                        ],
+                        &wire,
+                        CacheStatus::Bypass,
+                    );
+                }
+                Err(e) => {
+                    let msg = format!("{{\"error\":\"doh_error\",\"detail\":\"{e}\"}}");
+                    self.write_http(&mut stream, 400, &[("Content-Type", "application/json")], msg.as_bytes(), CacheStatus::Bypass);
+                }
+            }
+            self.record_latency(start.elapsed().as_micros() as u64);
+            return;
+        }
+
+        // 3) Multi-Layer DDoS & Bot Mitigation Shield
+        match self.ddos.inspect_http(
+            client_ip,
+            req.user_agent(),
+            req.header("accept").is_some(),
+            req.host().is_some(),
+            req.cookie(),
+        ) {
+            ShieldDecision::Allow { .. } => {}
+            ShieldDecision::Challenge { bot_score, reason, token } => {
+                self.record_event(
+                    client_ip,
+                    "BOT_CHALLENGE",
+                    format!("{reason} (score={bot_score})"),
+                    &req.path,
+                );
+                let html = challenge_html_page(&token, &req.raw_target);
+                self.write_http(
+                    &mut stream,
+                    403,
+                    &[
+                        ("Content-Type", "text/html; charset=utf-8"),
+                        ("X-Aegis-Challenge", &token),
+                    ],
+                    html.as_bytes(),
+                    CacheStatus::Bypass,
+                );
+                self.record_latency(start.elapsed().as_micros() as u64);
+                return;
+            }
+            ShieldDecision::RateLimited { retry_after_secs, scope } => {
+                self.record_event(client_ip, "RATE_LIMIT", format!("scope={scope}"), &req.path);
+                let retry = retry_after_secs.to_string();
+                let body = format!("{{\"error\":\"rate_limited\",\"scope\":\"{scope}\"}}");
+                self.write_http(
+                    &mut stream,
+                    429,
+                    &[
+                        ("Content-Type", "application/json"),
+                        ("Retry-After", &retry),
+                    ],
+                    body.as_bytes(),
+                    CacheStatus::Bypass,
+                );
+                self.record_latency(start.elapsed().as_micros() as u64);
+                return;
+            }
+            ShieldDecision::DropL4 { reason, ban_remaining_secs } => {
+                self.record_event(
+                    client_ip,
+                    "L4_DROP",
+                    format!("{reason} (ban={ban_remaining_secs}s)"),
+                    &req.path,
+                );
+                let body = format!("{{\"error\":\"l4_dropped\",\"reason\":\"{reason}\",\"ban_secs\":{ban_remaining_secs}}}");
+                self.write_http(&mut stream, 403, &[("Content-Type", "application/json")], body.as_bytes(), CacheStatus::Bypass);
+                self.record_latency(start.elapsed().as_micros() as u64);
+                return;
+            }
+        }
+
+        // 4) AVX2-Accelerated WAF Inspection
+        let verdict = self.waf.inspect(&req, client_ip);
+        if verdict.action == WafAction::Block {
+            self.ddos.record_waf_strike(client_ip);
+            let rules: Vec<String> = verdict.matches.iter().map(|m| m.rule_id.clone()).collect();
+            let rules_csv = rules.join(",");
+            self.record_event(
+                client_ip,
+                "WAF_BLOCK",
+                format!("score={} rules=[{}]", verdict.total_score, rules_csv),
+                &req.raw_target,
+            );
+            let body = format!(
+                "{{\"error\":\"blocked_by_aegis_waf\",\"pop\":\"{}\",\"score\":{},\"rules\":\"{}\"}}",
+                self.pop_id, verdict.total_score, rules_csv
+            );
+            self.write_http(
+                &mut stream,
+                403,
+                &[
+                    ("Content-Type", "application/json"),
+                    ("X-Aegis-WAF", "BLOCKED"),
+                    ("X-Aegis-WAF-Rules", &rules_csv),
+                ],
+                body.as_bytes(),
+                CacheStatus::Bypass,
+            );
+            self.record_latency(start.elapsed().as_micros() as u64);
+            return;
+        }
+
+        // 5) Sandboxed Aegis-Workers Edge Compute Isolate
+        let mut effective_target = req.raw_target.clone();
+        let mut worker_headers: Vec<(String, String)> = Vec::new();
+        {
+            let rt = WorkerRuntime::new(Arc::clone(&self.kv));
+            let compiled = self.worker.read().unwrap().clone();
+            let wreq = WorkerRequest {
+                method: req.method.clone(),
+                path: req.path.clone(),
+                query: req.query.clone(),
+                client_ip: client_ip.to_string(),
+                headers: req.headers.clone(),
+            };
+            match rt.execute(&compiled, &wreq) {
+                Ok(WorkerOutcome::Respond { status, headers, body, gas_used }) => {
+                    self.worker_short_circuits.fetch_add(1, Ordering::Relaxed);
+                    let mut hdr_refs: Vec<(&str, &str)> = headers
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.as_str()))
+                        .collect();
+                    let gas_s = gas_used.to_string();
+                    hdr_refs.push(("Content-Type", "application/json"));
+                    hdr_refs.push(("X-Aegis-Worker-Gas", &gas_s));
+                    self.write_http(&mut stream, status, &hdr_refs, &body, CacheStatus::Bypass);
+                    self.record_latency(start.elapsed().as_micros() as u64);
+                    return;
+                }
+                Ok(WorkerOutcome::PassThrough { rewritten_path, add_response_headers, .. }) => {
+                    if let Some(p) = rewritten_path {
+                        effective_target = p;
+                    }
+                    worker_headers = add_response_headers;
+                }
+                Err(e) => {
+                    self.record_event(client_ip, "WORKER_TRAP", format!("{e}"), &req.path);
+                }
+            }
+        }
+
+        // 6) Tiered Edge Cache (with Singleflight Coalescing) + Zero-Trust Origin Tunnel
+        let is_cacheable_method = req.method == "GET" || req.method == "HEAD";
+        let host = req.host().unwrap_or("edge.aegis.local");
+        let vary_key = req.header("accept-encoding").unwrap_or("");
+        let ckey = cache_key(host, &req.method, &effective_target, vary_key);
+        let inm = req.header("if-none-match");
+
+        if is_cacheable_method {
+            let fetch_res = self.cache.get_or_fetch(&ckey, &effective_target, inm, || {
+                self.fetch_from_hidden_origin(&req.method, &effective_target, &req.headers, &req.body)
+            });
+            match fetch_res {
+                Ok((cached, status_kind)) => {
+                    if status_kind == CacheStatus::NotModified304 {
+                        self.write_http(
+                            &mut stream,
+                            304,
+                            &[("ETag", &cached.etag)],
+                            &[],
+                            status_kind,
+                        );
+                    } else {
+                        let mut combined: Vec<(String, String)> = cached.headers.clone();
+                        combined.extend(worker_headers);
+                        if !combined.iter().any(|(k, _)| k.eq_ignore_ascii_case("etag")) {
+                            combined.push(("ETag".into(), cached.etag.clone()));
+                        }
+                        let refs: Vec<(&str, &str)> = combined
+                            .iter()
+                            .map(|(k, v)| (k.as_str(), v.as_str()))
+                            .collect();
+                        let body_slice = if req.method == "HEAD" { &[][..] } else { &cached.body[..] };
+                        self.write_http(&mut stream, cached.status, &refs, body_slice, status_kind);
+                    }
+                }
+                Err(err) => {
+                    let body = format!("{{\"error\":\"bad_gateway\",\"detail\":\"{err}\"}}");
+                    self.write_http(&mut stream, 502, &[("Content-Type", "application/json")], body.as_bytes(), CacheStatus::Bypass);
+                }
+            }
+        } else {
+            match self.fetch_from_hidden_origin(&req.method, &effective_target, &req.headers, &req.body) {
+                Ok((status, mut hdrs, body)) => {
+                    hdrs.extend(worker_headers);
+                    let refs: Vec<(&str, &str)> = hdrs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                    self.write_http(&mut stream, status, &refs, &body, CacheStatus::Bypass);
+                }
+                Err(err) => {
+                    let body = format!("{{\"error\":\"bad_gateway\",\"detail\":\"{err}\"}}");
+                    self.write_http(&mut stream, 502, &[("Content-Type", "application/json")], body.as_bytes(), CacheStatus::Bypass);
+                }
+            }
+        }
+
+        self.record_latency(start.elapsed().as_micros() as u64);
+    }
+
+    fn fetch_from_hidden_origin(
+        &self,
+        method: &str,
+        target: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
+        let origins = self.tunnel.connected_origins();
+        if origins.is_empty() {
+            return Err("no connected zero-trust origins".into());
+        }
+        // Choose primary origin via Maglev consistent hash over request target
+        let ring = MaglevRing::with_table_size(origins.clone(), 257);
+        let primary = ring.lookup(target.as_bytes()).unwrap_or(&origins[0]).to_string();
+
+        // Try primary first, then fail over to any other healthy connected origin
+        let mut order = Vec::with_capacity(origins.len());
+        order.push(primary.clone());
+        for o in origins {
+            if o != primary {
+                order.push(o);
+            }
+        }
+
+        let mut last_err = String::from("all origins unavailable");
+        for oid in order {
+            let breaker = {
+                self.origin_breakers
+                    .read()
+                    .unwrap()
+                    .get(&oid)
+                    .cloned()
+            };
+            if let Some(ref cb) = breaker {
+                if !cb.allow_request() {
+                    continue;
+                }
+            }
+            self.origin_fetches.fetch_add(1, Ordering::Relaxed);
+            match self.tunnel.forward_request(
+                &oid,
+                method,
+                target,
+                headers.to_vec(),
+                body.to_vec(),
+                Duration::from_secs(3),
+            ) {
+                Ok(resp) => {
+                    if let Some(ref cb) = breaker {
+                        cb.record_success();
+                    }
+                    return Ok((resp.status, resp.headers, resp.body));
+                }
+                Err(e) => {
+                    if let Some(ref cb) = breaker {
+                        cb.record_failure();
+                    }
+                    last_err = e;
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    fn write_http(
+        &self,
+        stream: &mut TcpStream,
+        status: u16,
+        headers: &[(&str, &str)],
+        body: &[u8],
+        cache_status: CacheStatus,
+    ) {
+        let reason = match status {
+            200 => "OK",
+            304 => "Not Modified",
+            400 => "Bad Request",
+            401 => "Unauthorized",
+            403 => "Forbidden",
+            404 => "Not Found",
+            413 => "Payload Too Large",
+            429 => "Too Many Requests",
+            502 => "Bad Gateway",
+            503 => "Service Unavailable",
+            _ => "OK",
+        };
+        let mut out = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nX-Aegis-PoP: {} ({})\r\nX-Aegis-Cache: {}\r\nConnection: close\r\n",
+            body.len(),
+            self.pop_id,
+            self.region,
+            cache_status.as_header_value()
+        );
+        for (k, v) in headers {
+            if k.eq_ignore_ascii_case("content-length") || k.eq_ignore_ascii_case("connection") {
+                continue;
+            }
+            out.push_str(&format!("{k}: {v}\r\n"));
+        }
+        out.push_str("\r\n");
+        let _ = stream.write_all(out.as_bytes());
+        if !body.is_empty() {
+            let _ = stream.write_all(body);
+        }
+        let _ = stream.flush();
+    }
+
+    pub fn telemetry(&self) -> PopTelemetry {
+        let cs = self.cache.stats();
+        let ws = self.waf.stats();
+        let ds = self.ddos.stats();
+        let ts = self.tunnel.stats();
+        let (gv, gr) = self.gossip_auth.stats();
+
+        let (p50, p99) = {
+            let mut v: Vec<u64> = self.latencies_us.lock().unwrap().iter().copied().collect();
+            if v.is_empty() {
+                (0, 0)
+            } else {
+                v.sort_unstable();
+                let p50 = v[v.len() / 2];
+                let p99 = v[((v.len() - 1) * 99) / 100];
+                (p50, p99)
+            }
+        };
+
+        PopTelemetry {
+            pop_id: self.pop_id.clone(),
+            region: self.region.clone(),
+            healthy: self.is_healthy(),
+            http_addr: self.http_addr,
+            tunnel_addr: self.tunnel.local_addr,
+            gossip_addr: self.gossip_addr,
+            total_requests: self.total_requests.load(Ordering::Relaxed),
+            origin_fetches: self.origin_fetches.load(Ordering::Relaxed),
+            worker_short_circuits: self.worker_short_circuits.load(Ordering::Relaxed),
+            cache_hits: cs.hits,
+            cache_misses: cs.misses,
+            cache_coalesced: cs.coalesced,
+            cache_entries: cs.entries,
+            cache_purges: cs.purges,
+            waf_blocked: ws.blocked,
+            waf_fast_path: ws.fast_path_clean,
+            ddos_challenged: ds.challenged,
+            ddos_rate_limited: ds.rate_limited,
+            ddos_l4_dropped: ds.l4_dropped,
+            gossip_verified: gv,
+            gossip_rejected: gr,
+            tunnel_origins: ts.connected_origins,
+            tunnel_rotations: ts.key_rotations,
+            tunnel_migrations: ts.migrations_verified,
+            p50_us: p50,
+            p99_us: p99,
+        }
+    }
+
+    pub fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+        // Unblock the blocking TcpListener::accept() immediately
+        let _ = TcpStream::connect_timeout(&self.http_addr, Duration::from_millis(50));
+        let threads = std::mem::take(&mut *self.threads.lock().unwrap());
+        for t in threads {
+            let _ = t.join();
+        }
+    }
+}
