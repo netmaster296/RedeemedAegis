@@ -20,4 +20,4 @@ Welcome! **RedeemedAegis: future-proof infrastructure** is built as an open-sour
    cargo run --release --bin aegis-cluster -- --smoke-test
    ```
 3. All non-assembly crates enforce `#![forbid(unsafe_code)]`.
-4. All contributions are licensed under **GPL-3.0-only**.
+4. All contributions are licensed under the **Project Redemption Strong-Copyleft License (`PR-SCL v1.0`, Network-Copyleft, Anti-Capture Edition)** (see [`LICENSE`](LICENSE), including Section 1).

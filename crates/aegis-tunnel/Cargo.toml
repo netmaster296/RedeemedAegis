@@ -2,7 +2,7 @@
 name = "aegis-tunnel"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "newnet identity-separated Wire v2 BBRv1 core, Maglev consistent hashing, Zero-Trust Noise_IK + forward-secret PQ-PSK tunnel with RFC 6479 anti-replay, and AGP2 encrypted Wegman-Carter M127 gossip."
 
 [features]

@@ -2,7 +2,7 @@
 name = "aegis-waf"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "AVX2-accelerated HTTP/1.1 anti-smuggling parser, multi-pass canonical WAF scanner (OWASP SQLi/XSS/LFI/CMDi/SSRF/Log4Shell), and custom firewall rule DSL."
 
 [features]

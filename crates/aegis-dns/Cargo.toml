@@ -2,7 +2,7 @@
 name = "aegis-dns"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Authoritative RFC 1035 UDP/TCP DNS, DNS-over-HTTPS (RFC 8484), Ed25519 DNSSEC RRSIG signing/verification, RRL, ANY anti-amplification, and health-aware Anycast steering."
 
 [features]

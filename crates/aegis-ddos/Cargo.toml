@@ -2,7 +2,7 @@
 name = "aegis-ddos"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Stateless L3/L4 cookie defense, lock-free Count-Min Sketch, hierarchical token buckets, and L7 cryptographic bot mitigation for Aegis-Edge."
 
 [features]

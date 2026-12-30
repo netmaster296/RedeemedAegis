@@ -156,7 +156,7 @@ cargo run --release --bin aegis-cluster -- --smoke-test
 
 ## Contributing & Community
 
-RedeemedAegis is open-source under **GPL-3.0-only** — built for learning, hacking, auditing, and scaling toward sovereign edge infrastructure.
+RedeemedAegis is licensed under the **Project Redemption Strong-Copyleft License (`PR-SCL v1.0`, Network-Copyleft, Anti-Capture Edition)** — see [`LICENSE`](LICENSE) — built for learning, hacking, auditing, and scaling toward sovereign edge infrastructure.
 - Architecture & Bare-Metal BGP/XDP Blueprint: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
 - Data-in-Transit & Data-at-Rest Audit Report: [`docs/SECURITY_AUDIT.md`](docs/SECURITY_AUDIT.md)
 - How to Contribute: [`CONTRIBUTING.md`](CONTRIBUTING.md)

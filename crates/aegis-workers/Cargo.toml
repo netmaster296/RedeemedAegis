@@ -2,7 +2,7 @@
 name = "aegis-workers"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Zero-dependency sandboxed Edge Compute bytecode VM and AegisScript compiler with deterministic instruction gas metering, memory limits, and Edge KV bindings."
 
 [features]

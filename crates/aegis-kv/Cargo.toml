@@ -2,7 +2,7 @@
 name = "aegis-kv"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Sharded CAS Edge KV store (zos-hlasm-kvstore inspired) and tiered HTTP Edge Cache with Singleflight request coalescing, ETag/Vary support, and instant tag/prefix purge."
 
 [features]

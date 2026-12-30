@@ -2,7 +2,7 @@
 name = "aegis-edge"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Unified hypersecure multi-PoP Edge Cloud (Cloudflare competitor) running 100% locally on 127.0.0.1 at $0 spend: Anycast Maglev, AVX2 WAF, DDoS shield, Edge Cache/KV, Workers VM, DNS/DoH/DNSSEC, Noise_IK+PQ-PSK Origin Tunnels, and live NOC Dashboard."
 
 [features]
