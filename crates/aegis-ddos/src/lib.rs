@@ -26,7 +26,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use aegis_asm::{crc32c, ct_eq_16, secure_zero, wc_mac_m127};
 use hmac::{Hmac, Mac};
 use rand::RngCore;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -314,6 +314,9 @@ pub struct ShieldConfig {
     /// Bot score >= this threshold triggers a stateless cryptographic cookie challenge.
     pub challenge_score_threshold: u32,
     pub challenge_ttl_secs: u64,
+    /// Leading zero bits required for client-side SHA-256 Proof-of-Work on `__aegis_chk`.
+    /// Default = `16` (~65,536 hashes, ~15ms in JS; stops raw curl challenge replay).
+    pub challenge_pow_bits: u8,
     /// When true, even moderate-risk clients receive a challenge.
     pub under_attack_mode: bool,
 }
@@ -330,7 +333,8 @@ impl Default for ShieldConfig {
             l4_ban_threshold_per_sec: 500,
             l4_ban_duration_secs: 30,
             challenge_score_threshold: 55,
-            challenge_ttl_secs: 600,
+            challenge_ttl_secs: 120,
+            challenge_pow_bits: 16,
             under_attack_mode: false,
         }
     }
@@ -343,6 +347,7 @@ pub enum ShieldDecision {
         bot_score: u32,
         reason: &'static str,
         token: String,
+        pow_bits: u8,
     },
     RateLimited {
         retry_after_secs: u64,
@@ -352,6 +357,100 @@ pub enum ShieldDecision {
         reason: &'static str,
         ban_remaining_secs: u64,
     },
+}
+
+/// Normalize an HTTP `Host` header for challenge scope binding (lowercase, no `:port` or trailing `.`).
+pub fn normalize_challenge_host(host: Option<&str>) -> String {
+    let raw = host.unwrap_or("").trim();
+    let without_port = if raw.starts_with('[') {
+        raw
+    } else {
+        raw.split(':').next().unwrap_or(raw)
+    };
+    without_port.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Map a request path to a coarse privilege/route class so solving a challenge on
+/// a static page never unlocks sensitive API/contact/admin endpoints.
+pub fn classify_path(path: &str) -> &'static str {
+    let low = path.trim().to_ascii_lowercase();
+    let clean = low.split('?').next().unwrap_or(&low);
+    if clean == "/admin" || clean.starts_with("/admin/") || clean.starts_with("/internal") {
+        "admin"
+    } else if clean == "/webhooks" || clean.starts_with("/webhooks/") {
+        "webhook"
+    } else if clean == "/contact" || clean.starts_with("/contact/") {
+        "contact"
+    } else if clean == "/api" || clean.starts_with("/api/") {
+        "api"
+    } else if clean == "/edge" || clean.starts_with("/edge/") {
+        "edge"
+    } else if clean == "/"
+        || clean.ends_with(".html")
+        || clean.ends_with(".css")
+        || clean.ends_with(".js")
+        || clean.ends_with(".png")
+        || clean.ends_with(".jpg")
+        || clean.ends_with(".svg")
+        || clean.ends_with(".ico")
+        || clean.ends_with(".txt")
+        || clean.ends_with(".xml")
+        || clean.ends_with(".json")
+    {
+        "static"
+    } else {
+        "other"
+    }
+}
+
+fn leading_zero_bits(hash: &[u8; 32]) -> u32 {
+    let mut total = 0u32;
+    for &b in hash {
+        if b == 0 {
+            total += 8;
+        } else {
+            total += b.leading_zeros();
+            break;
+        }
+    }
+    total
+}
+
+/// Verify that `SHA-256("aegis-pow-v1|" || challenge || "|" || nonce_hex)` has
+/// at least `difficulty_bits` leading zero bits.
+pub fn verify_pow_nonce(challenge: &str, nonce_hex: &str, difficulty_bits: u8) -> bool {
+    if difficulty_bits == 0 {
+        return true;
+    }
+    if nonce_hex.is_empty()
+        || nonce_hex.len() > 32
+        || !nonce_hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return false;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"aegis-pow-v1|");
+    hasher.update(challenge.as_bytes());
+    hasher.update(b"|");
+    hasher.update(nonce_hex.as_bytes());
+    let digest: [u8; 32] = hasher.finalize().into();
+    leading_zero_bits(&digest) >= difficulty_bits as u32
+}
+
+/// Solve the client-side Proof-of-Work for a challenge seed `<exp_hex>.<tag_hex>`,
+/// returning the full cookie value `<exp_hex>.<tag_hex>.<nonce_hex>`.
+pub fn solve_challenge_pow(challenge: &str, difficulty_bits: u8) -> String {
+    if difficulty_bits == 0 {
+        return challenge.to_string();
+    }
+    let mut nonce: u64 = 0;
+    loop {
+        let nonce_hex = format!("{nonce:x}");
+        if verify_pow_nonce(challenge, &nonce_hex, difficulty_bits) {
+            return format!("{challenge}.{nonce_hex}");
+        }
+        nonce = nonce.wrapping_add(1);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -533,28 +632,60 @@ impl DdosShield {
         }
     }
 
-    /// Generate a signed `__aegis_chk` challenge token bound to `(ip, user_agent, expiry)`.
-    pub fn issue_challenge_token(&self, ip: IpAddr, user_agent: &str, now_secs: u64) -> String {
-        let ttl = self.config.lock().unwrap().challenge_ttl_secs;
-        let exp = now_secs + ttl;
+    fn build_challenge_ctx(exp: u64, user_agent: &str, host: &str, path: &str) -> [u8; 20] {
         let ua_crc = crc32c(user_agent.as_bytes());
-        let mut ctx = [0u8; 12];
+        let host_norm = normalize_challenge_host(Some(host));
+        let host_crc = crc32c(host_norm.as_bytes());
+        let pclass = classify_path(path);
+        let pclass_crc = crc32c(pclass.as_bytes());
+        let mut ctx = [0u8; 20];
         ctx[..8].copy_from_slice(&exp.to_le_bytes());
         ctx[8..12].copy_from_slice(&ua_crc.to_le_bytes());
+        ctx[12..16].copy_from_slice(&host_crc.to_le_bytes());
+        ctx[16..20].copy_from_slice(&pclass_crc.to_le_bytes());
+        ctx
+    }
+
+    /// Generate a signed, unsolved `__aegis_chk` challenge seed bound to
+    /// `(ip, user_agent, host, path_class, expiry)`. Clients must also attach a
+    /// valid SHA-256 Proof-of-Work nonce when `challenge_pow_bits > 0`.
+    pub fn issue_challenge_token_scoped(
+        &self,
+        ip: IpAddr,
+        user_agent: &str,
+        host: &str,
+        path: &str,
+        now_secs: u64,
+    ) -> String {
+        let ttl = self.config.lock().unwrap().challenge_ttl_secs;
+        let exp = now_secs + ttl;
+        let ctx = Self::build_challenge_ctx(exp, user_agent, host, path);
         let tag = self.l7_cookies.issue(ip, 0, &ctx, now_secs);
         format!("{exp:x}.{}", hex::encode(tag))
     }
 
-    /// Verify a `__aegis_chk=<exp_hex>.<tag_hex>` token from a `Cookie` header.
-    pub fn verify_challenge_cookie(
+    /// Backwards-compatible wrapper bound to default host `""` and path `"/"`.
+    pub fn issue_challenge_token(&self, ip: IpAddr, user_agent: &str, now_secs: u64) -> String {
+        self.issue_challenge_token_scoped(ip, user_agent, "", "/", now_secs)
+    }
+
+    /// Verify a solved `__aegis_chk=<exp_hex>.<tag_hex>.<nonce_hex>` cookie bound
+    /// to `(ip, user_agent, host, path_class, expiry)` AND Proof-of-Work difficulty.
+    pub fn verify_challenge_cookie_scoped(
         &self,
         cookie_header: Option<&str>,
         ip: IpAddr,
         user_agent: &str,
+        host: &str,
+        path: &str,
         now_secs: u64,
     ) -> bool {
         let Some(hdr) = cookie_header else {
             return false;
+        };
+        let (pow_bits, max_ttl) = {
+            let cfg = self.config.lock().unwrap();
+            (cfg.challenge_pow_bits, cfg.challenge_ttl_secs)
         };
         for part in hdr.split(';') {
             let trimmed = part.trim();
@@ -563,10 +694,14 @@ impl DdosShield {
                 let (Some(exp_hex), Some(tag_hex)) = (split.next(), split.next()) else {
                     continue;
                 };
+                let nonce_opt = split.next();
+                if split.next().is_some() {
+                    continue;
+                }
                 let Ok(exp) = u64::from_str_radix(exp_hex, 16) else {
                     continue;
                 };
-                if exp < now_secs {
+                if exp < now_secs || exp > now_secs.saturating_add(max_ttl).saturating_add(60) {
                     continue;
                 }
                 let Ok(tag_bytes) = hex::decode(tag_hex) else {
@@ -577,19 +712,59 @@ impl DdosShield {
                 }
                 let mut tag = [0u8; 16];
                 tag.copy_from_slice(&tag_bytes);
-                let ua_crc = crc32c(user_agent.as_bytes());
-                let mut ctx = [0u8; 12];
-                ctx[..8].copy_from_slice(&exp.to_le_bytes());
-                ctx[8..12].copy_from_slice(&ua_crc.to_le_bytes());
-                if self.l7_cookies.verify(&tag, ip, 0, &ctx, now_secs) {
-                    return true;
+                let ctx = Self::build_challenge_ctx(exp, user_agent, host, path);
+                if !self.l7_cookies.verify(&tag, ip, 0, &ctx, now_secs) {
+                    continue;
                 }
+                if pow_bits > 0 {
+                    let Some(nonce_hex) = nonce_opt else {
+                        continue;
+                    };
+                    let seed = format!("{exp_hex}.{tag_hex}");
+                    if !verify_pow_nonce(&seed, nonce_hex, pow_bits) {
+                        continue;
+                    }
+                }
+                return true;
             }
         }
         false
     }
 
-    /// Evaluate an incoming L4/L7 HTTP request through all DDoS & bot layers.
+    /// Backwards-compatible cookie verifier for default host `""` and path `"/"`.
+    pub fn verify_challenge_cookie(
+        &self,
+        cookie_header: Option<&str>,
+        ip: IpAddr,
+        user_agent: &str,
+        now_secs: u64,
+    ) -> bool {
+        self.verify_challenge_cookie_scoped(cookie_header, ip, user_agent, "", "/", now_secs)
+    }
+
+    /// Evaluate an incoming L4/L7 HTTP request through all DDoS & bot layers
+    /// with full Host and path-class binding for cryptographic challenges.
+    pub fn inspect_http_scoped(
+        &self,
+        ip: IpAddr,
+        user_agent: Option<&str>,
+        has_accept: bool,
+        host: Option<&str>,
+        path: &str,
+        cookie_header: Option<&str>,
+    ) -> ShieldDecision {
+        self.inspect_http_scoped_at(
+            ip,
+            user_agent,
+            has_accept,
+            host,
+            path,
+            cookie_header,
+            now_unix_ms(),
+        )
+    }
+
+    /// Backwards-compatible entry point (prefer `inspect_http_scoped` in HTTP servers).
     pub fn inspect_http(
         &self,
         ip: IpAddr,
@@ -598,11 +773,12 @@ impl DdosShield {
         has_host: bool,
         cookie_header: Option<&str>,
     ) -> ShieldDecision {
-        self.inspect_http_at(
+        self.inspect_http_scoped_at(
             ip,
             user_agent,
             has_accept,
-            has_host,
+            if has_host { Some("") } else { None },
+            "/",
             cookie_header,
             now_unix_ms(),
         )
@@ -617,6 +793,29 @@ impl DdosShield {
         cookie_header: Option<&str>,
         now_ms: u64,
     ) -> ShieldDecision {
+        self.inspect_http_scoped_at(
+            ip,
+            user_agent,
+            has_accept,
+            if has_host { Some("") } else { None },
+            "/",
+            cookie_header,
+            now_ms,
+        )
+    }
+
+    pub fn inspect_http_scoped_at(
+        &self,
+        ip: IpAddr,
+        user_agent: Option<&str>,
+        has_accept: bool,
+        host: Option<&str>,
+        path: &str,
+        cookie_header: Option<&str>,
+        now_ms: u64,
+    ) -> ShieldDecision {
+        let has_host = host.is_some();
+        let host_str = host.unwrap_or("");
         self.total_checked.fetch_add(1, Ordering::Relaxed);
         let now_secs = now_ms / 1000;
         let cfg = self.config_snapshot();
@@ -734,12 +933,19 @@ impl DdosShield {
         let score = score.min(100);
 
         if score >= cfg.challenge_score_threshold {
-            if self.verify_challenge_cookie(cookie_header, ip, ua, now_secs) {
+            if self.verify_challenge_cookie_scoped(
+                cookie_header,
+                ip,
+                ua,
+                host_str,
+                path,
+                now_secs,
+            ) {
                 self.challenge_passed.fetch_add(1, Ordering::Relaxed);
                 self.allowed.fetch_add(1, Ordering::Relaxed);
                 return ShieldDecision::Allow { bot_score: score };
             }
-            let token = self.issue_challenge_token(ip, ua, now_secs);
+            let token = self.issue_challenge_token_scoped(ip, ua, host_str, path, now_secs);
             self.challenged.fetch_add(1, Ordering::Relaxed);
             return ShieldDecision::Challenge {
                 bot_score: score,
@@ -749,6 +955,7 @@ impl DdosShield {
                     "high_bot_score"
                 },
                 token,
+                pow_bits: cfg.challenge_pow_bits,
             };
         }
 
@@ -784,17 +991,63 @@ impl DdosShield {
     }
 }
 
-/// Build an HTML challenge page that automatically sets `__aegis_chk` via
-/// browser script / meta refresh for legitimate browsers while stopping raw bots.
-pub fn challenge_html_page(token: &str, request_path: &str) -> String {
-    let safe_path = request_path.replace('"', "").replace('<', "").replace('>', "");
+/// Build an HTML Proof-of-Work verification page that requires the browser to
+/// compute a SHA-256 nonce over the server-signed challenge seed before setting
+/// `__aegis_chk=<seed>.<nonce>`. Never prints a pre-solved replay cookie.
+pub fn challenge_html_page(
+    challenge: &str,
+    pow_bits: u8,
+    request_path: &str,
+    is_tls: bool,
+) -> String {
+    // Strictly sanitize & neutralize JS string / XSS / open-redirect characters
+    let mut safe_path: String = request_path
+        .chars()
+        .filter(|&c| {
+            (c as u32) >= 0x20
+                && c != '\x7f'
+                && !matches!(c, '"' | '\'' | '<' | '>' | '\\' | '`')
+        })
+        .collect();
+    if !safe_path.starts_with('/') {
+        safe_path.insert(0, '/');
+    }
+    while safe_path.starts_with("//") {
+        safe_path.remove(0);
+    }
+    let secure_attr = if is_tls { "; Secure" } else { "" };
+    // Compact zero-dependency SHA-256 PoW solver (WebCrypto + pure-JS fallback)
     format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Aegis-Edge Security Verification</title>\
-        <script>document.cookie=\"__aegis_chk={token}; Path=/; SameSite=Lax\";location.replace(\"{safe_path}\");</script>\
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Security Verification</title>\
+        <script>(async function(){{\
+        var c=\"{challenge}\",b={pow_bits},p=\"{safe_path}\",s=\"{secure_attr}\";\
+        function ok(u){{var z=0;for(var i=0;i<u.length;i++){{var v=u[i];if(v===0){{z+=8;}}else{{z+=Math.clz32(v)-24;break;}}}}return z>=b;}}\
+        function sha256fb(str){{\
+          var d=[],i,j,k=[],h=[0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];\
+          for(i=0;i<str.length;i++)d.push(str.charCodeAt(i)&255);\
+          var l=d.length*8;d.push(128);while((d.length%64)!==56)d.push(0);\
+          for(i=7;i>=0;i--)d.push((i<4?(l/Math.pow(2,i*8)):0)&255);\
+          var pr=function(n){{for(var x=2;x*x<=n;x++)if(n%x===0)return 0;return 1;}};\
+          for(i=2;k.length<64;i++)if(pr(i))k.push((Math.pow(i,1/3)%1)*4294967296|0);\
+          var rr=function(v,n){{return(v>>>n)|(v<<(32-n));}};\
+          for(i=0;i<d.length;i+=64){{\
+            var w=[];for(j=0;j<16;j++)w[j]=(d[i+j*4]<<24)|(d[i+j*4+1]<<16)|(d[i+j*4+2]<<8)|d[i+j*4+3];\
+            for(j=16;j<64;j++){{var s0=rr(w[j-15],7)^rr(w[j-15],18)^(w[j-15]>>>3),s1=rr(w[j-2],17)^rr(w[j-2],19)^(w[j-2]>>>10);w[j]=(w[j-16]+s0+w[j-7]+s1)|0;}}\
+            var a=h[0],bb=h[1],cc=h[2],dd=h[3],e=h[4],f=h[5],g=h[6],hh=h[7];\
+            for(j=0;j<64;j++){{var S1=rr(e,6)^rr(e,11)^rr(e,25),ch=(e&f)^((~e)&g),t1=(hh+S1+ch+k[j]+w[j])|0,S0=rr(a,2)^rr(a,13)^rr(a,22),maj=(a&bb)^(a&cc)^(bb&cc),t2=(S0+maj)|0;hh=g;g=f;f=e;e=(dd+t1)|0;dd=cc;cc=bb;bb=a;a=(t1+t2)|0;}}\
+            h[0]=(h[0]+a)|0;h[1]=(h[1]+bb)|0;h[2]=(h[2]+cc)|0;h[3]=(h[3]+dd)|0;h[4]=(h[4]+e)|0;h[5]=(h[5]+f)|0;h[6]=(h[6]+g)|0;h[7]=(h[7]+hh)|0;\
+          }}\
+          var o=new Uint8Array(32);for(i=0;i<8;i++){{o[i*4]=(h[i]>>>24)&255;o[i*4+1]=(h[i]>>>16)&255;o[i*4+2]=(h[i]>>>8)&255;o[i*4+3]=h[i]&255;}}return o;\
+        }}\
+        var enc=new TextEncoder(),sub=(window.crypto&&crypto.subtle)?crypto.subtle:null;\
+        for(var n=0;;n++){{\
+          var hx=n.toString(16),inp=\"aegis-pow-v1|\"+c+\"|\"+hx;\
+          var dig=sub?new Uint8Array(await sub.digest(\"SHA-256\",enc.encode(inp))):sha256fb(inp);\
+          if(b===0||ok(dig)){{document.cookie=\"__aegis_chk=\"+(b===0?c:(c+\".\"+hx))+\"; Path=/; SameSite=Lax\"+s;location.replace(p);return;}}\
+        }}}})();</script>\
         </head><body style=\"background:#0b1020;color:#e2e8f0;font-family:monospace;padding:2rem\">\
-        <h2>Aegis-Edge Cryptographic Challenge</h2>\
-        <p>Verifying client authenticity via stateless Wegman-Carter M127 token...</p>\
-        <p>Retry with header: <code>Cookie: __aegis_chk={token}</code></p></body></html>"
+        <h2>Checking your browser...</h2>\
+        <p>JavaScript verification is required to continue.</p></body></html>"
     )
 }
 
@@ -872,23 +1125,41 @@ mod tests {
         let ua = "sqlmap/1.8";
         let now = 1_700_000_100_000u64;
 
-        let dec = shield.inspect_http_at(ip, Some(ua), true, true, None, now);
-        let token = match dec {
-            ShieldDecision::Challenge { token, bot_score, .. } => {
+        let dec = shield.inspect_http_scoped_at(ip, Some(ua), true, Some("example.com"), "/api/data", None, now);
+        let (seed, pow_bits) = match dec {
+            ShieldDecision::Challenge { token, bot_score, pow_bits, .. } => {
                 assert!(bot_score >= 55);
-                token
+                (token, pow_bits)
             }
             other => panic!("expected Challenge, got {other:?}"),
         };
 
-        // Replaying with the signed cookie passes verification
-        let cookie_hdr = format!("foo=bar; __aegis_chk={token}");
-        let dec2 = shield.inspect_http_at(ip, Some(ua), true, true, Some(&cookie_hdr), now + 500);
+        // Raw replay of unsolved challenge seed MUST be rejected!
+        let raw_cookie = format!("foo=bar; __aegis_chk={seed}");
+        let dec_raw = shield.inspect_http_scoped_at(ip, Some(ua), true, Some("example.com"), "/api/data", Some(&raw_cookie), now + 500);
+        assert!(matches!(dec_raw, ShieldDecision::Challenge { .. }), "unsolved challenge seed MUST NOT pass!");
+
+        // Solving the Proof-of-Work passes verification on matching (ip, ua, host, path_class)
+        let solved = solve_challenge_pow(&seed, pow_bits);
+        let cookie_hdr = format!("foo=bar; __aegis_chk={solved}");
+        let dec2 = shield.inspect_http_scoped_at(ip, Some(ua), true, Some("example.com"), "/api/other", Some(&cookie_hdr), now + 500);
         assert!(matches!(dec2, ShieldDecision::Allow { .. }));
+
+        // Replaying the solved cookie on a DIFFERENT Host MUST fail!
+        let dec_host = shield.inspect_http_scoped_at(ip, Some(ua), true, Some("billing.example.com"), "/api/data", Some(&cookie_hdr), now + 500);
+        assert!(matches!(dec_host, ShieldDecision::Challenge { .. }), "cross-host replay MUST fail");
+
+        // Replaying the solved cookie on a DIFFERENT path class (api -> admin) MUST fail!
+        let dec_path = shield.inspect_http_scoped_at(ip, Some(ua), true, Some("example.com"), "/admin/panel", Some(&cookie_hdr), now + 500);
+        assert!(matches!(dec_path, ShieldDecision::Challenge { .. }), "cross-path-class replay MUST fail");
 
         // Replaying the same cookie from a DIFFERENT IP fails!
         let other_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 13));
-        let dec3 = shield.inspect_http_at(other_ip, Some(ua), true, true, Some(&cookie_hdr), now + 500);
+        let dec3 = shield.inspect_http_scoped_at(other_ip, Some(ua), true, Some("example.com"), "/api/data", Some(&cookie_hdr), now + 500);
         assert!(matches!(dec3, ShieldDecision::Challenge { .. }));
+
+        // Replaying after 120s TTL expiry MUST fail!
+        let dec_exp = shield.inspect_http_scoped_at(ip, Some(ua), true, Some("example.com"), "/api/data", Some(&cookie_hdr), now + 130_000);
+        assert!(matches!(dec_exp, ShieldDecision::Challenge { .. }), "expired token MUST fail");
     }
 }

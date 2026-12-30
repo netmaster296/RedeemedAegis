@@ -94,6 +94,8 @@ fn main() {
     shield_cfg.per_ip_rps = cfg.per_ip_rps;
     shield_cfg.per_ip_burst = cfg.per_ip_burst;
     shield_cfg.under_attack_mode = cfg.under_attack_mode;
+    shield_cfg.challenge_ttl_secs = cfg.challenge_ttl_secs;
+    shield_cfg.challenge_pow_bits = cfg.challenge_pow_bits;
 
     let tunnel_bind: SocketAddr = cfg.tunnel_bind.parse().expect("invalid tunnel_bind");
     let pop = EdgePop::spawn_with_binds(
@@ -116,6 +118,8 @@ fn main() {
     pop.set_access_logging(true);
     pop.set_worker_enabled(cfg.enable_default_worker);
     pop.set_origin_timeout_secs(cfg.origin_timeout_secs);
+    pop.set_expose_debug_headers(cfg.expose_debug_headers);
+    pop.set_doh_enabled(cfg.enable_doh && dns.has_loaded_zone());
     let reject_unknown = cfg
         .reject_unknown_hosts
         .unwrap_or(!cfg.vhosts.is_empty());
@@ -274,6 +278,13 @@ fn main() {
     } else {
         println!("  AuthoritativeDNS: disabled (external DNS e.g. Porkbun)");
     }
+    println!(
+        "  Hardening       : debug_headers={} doh={} health=hmac-gated challenge_pow={}b/{}s",
+        cfg.expose_debug_headers,
+        cfg.enable_doh && dns.has_loaded_zone(),
+        cfg.challenge_pow_bits,
+        cfg.challenge_ttl_secs
+    );
     if !cfg.vhosts.is_empty() {
         println!("  Virtual Hosts   : {}", cfg.vhosts.len());
         for vh in &cfg.vhosts {

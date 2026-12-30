@@ -69,7 +69,7 @@ pub fn forward_to_upstream_http(
 ) -> TunnelHttpResponse {
     let mut stream = match TcpStream::connect_timeout(&upstream_addr, timeout) {
         Ok(s) => s,
-        Err(e) => {
+        Err(_) => {
             return TunnelHttpResponse {
                 req_id: req.req_id,
                 status: 502,
@@ -77,7 +77,7 @@ pub fn forward_to_upstream_http(
                     ("Content-Type".into(), "application/json".into()),
                     ("Cache-Control".into(), "no-store".into()),
                 ],
-                body: format!("{{\"error\":\"upstream_unreachable\",\"detail\":\"{e}\"}}").into_bytes(),
+                body: b"{\"error\":\"bad_gateway\"}".to_vec(),
             };
         }
     };
@@ -458,6 +458,26 @@ pub fn serve_static_dir(root: &Path, req: TunnelHttpRequest) -> TunnelHttpRespon
             };
         }
         Err(_) => {
+            // If a confined custom `404.html` exists in `root`, serve it with status 404
+            // and matching `_headers` security headers so static 404 semantics stay identical
+            // across edge layers (eliminates SPA catch-all 200 & two-layer 404 drift).
+            if let Ok(not_found_path) = resolve_confined_static_file(root, "/404.html") {
+                if let Ok(bytes) = fs::read(&not_found_path) {
+                    let mut headers = vec![
+                        ("Content-Type".into(), "text/html; charset=utf-8".into()),
+                        ("Cache-Control".into(), "public, max-age=15".into()),
+                    ];
+                    let rules = load_headers_file(root);
+                    let file_hdrs = matching_headers_for_path(&rules, "/404.html");
+                    merge_headers(&mut headers, &file_hdrs);
+                    return TunnelHttpResponse {
+                        req_id: req.req_id,
+                        status: 404,
+                        headers,
+                        body: if req.method == "HEAD" { Vec::new() } else { bytes },
+                    };
+                }
+            }
             return TunnelHttpResponse {
                 req_id: req.req_id,
                 status: 404,
@@ -574,7 +594,15 @@ pub fn stream_static_file_http<W: Write>(
     keep_alive: bool,
     download_attachments: bool,
     extra_headers: &[(String, String)],
+    expose_debug_headers: bool,
 ) -> u16 {
+    let debug_hdrs = if expose_debug_headers {
+        format!(
+            "X-Aegis-PoP: {pop_id} ({region})\r\nX-Aegis-NodeId: {node_id}\r\nX-Aegis-Cache: DIRECT-STREAM\r\n"
+        )
+    } else {
+        String::new()
+    };
     let write_simple = |stream: &mut W,
                         status: u16,
                         reason: &str,
@@ -592,7 +620,7 @@ pub fn stream_static_file_http<W: Write>(
             ""
         };
         let mut head = format!(
-            "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nX-Aegis-PoP: {pop_id} ({region})\r\nX-Aegis-NodeId: {node_id}\r\nX-Aegis-Cache: DIRECT-STREAM\r\n{hsts}{conn}",
+            "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\n{debug_hdrs}{hsts}{conn}",
             body.len()
         );
         for (k, v) in hdrs {
@@ -766,7 +794,7 @@ pub fn stream_static_file_http<W: Write>(
     };
 
     let mut head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Length: {send_len}\r\nX-Aegis-PoP: {pop_id} ({region})\r\nX-Aegis-NodeId: {node_id}\r\nX-Aegis-Cache: DIRECT-STREAM\r\n{hsts}{conn}"
+        "HTTP/1.1 {status} {reason}\r\nContent-Length: {send_len}\r\n{debug_hdrs}{hsts}{conn}"
     );
     for (k, v) in &headers {
         if k.eq_ignore_ascii_case("content-length") || k.eq_ignore_ascii_case("connection") {

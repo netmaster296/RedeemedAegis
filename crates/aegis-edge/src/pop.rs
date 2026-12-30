@@ -19,8 +19,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use aegis_asm::{ct_eq_32, secure_zero};
 use aegis_ddos::{challenge_html_page, DdosShield, ShieldConfig, ShieldDecision};
 use aegis_dns::DnsEngine;
 use aegis_kv::{cache_key, CacheStatus, EdgeCache, EdgeKvStore};
@@ -34,7 +35,18 @@ use aegis_workers::{
     compile_script, CompiledWorker, WorkerOutcome, WorkerRequest, WorkerRuntime,
     DEFAULT_EDGE_WORKER_SCRIPT,
 };
+use hmac::{Hmac, Mac};
 use rustls::{ServerConnection, StreamOwned};
+use sha2::Sha256;
+
+type HmacSha256 = Hmac<Sha256>;
+
+struct ZeroizedSecret([u8; 32]);
+impl Drop for ZeroizedSecret {
+    fn drop(&mut self) {
+        secure_zero(&mut self.0);
+    }
+}
 
 use crate::config::VhostSpec;
 use crate::origin_proxy::{normalize_host_header, stream_static_file_http};
@@ -119,8 +131,11 @@ pub struct EdgePop {
     pub access_logging: Arc<AtomicBool>,
     pub worker_enabled: Arc<AtomicBool>,
     pub reject_unknown_hosts: Arc<AtomicBool>,
+    pub expose_debug_headers: Arc<AtomicBool>,
+    pub doh_enabled: Arc<AtomicBool>,
     pub origin_timeout_secs: Arc<AtomicU64>,
     pub vhosts: Arc<RwLock<HashMap<String, VhostSpec>>>,
+    internal_auth_secret: ZeroizedSecret,
     active_conns: Arc<AtomicUsize>,
     pub ddos: Arc<DdosShield>,
     pub waf: Arc<WafEngine>,
@@ -241,8 +256,11 @@ impl EdgePop {
             access_logging: Arc::new(AtomicBool::new(false)),
             worker_enabled: Arc::new(AtomicBool::new(true)),
             reject_unknown_hosts: Arc::new(AtomicBool::new(false)),
+            expose_debug_headers: Arc::new(AtomicBool::new(false)),
+            doh_enabled: Arc::new(AtomicBool::new(false)),
             origin_timeout_secs: Arc::new(AtomicU64::new(15)),
             vhosts: Arc::new(RwLock::new(HashMap::new())),
+            internal_auth_secret: ZeroizedSecret(gossip_secret),
             active_conns: Arc::new(AtomicUsize::new(0)),
             ddos: Arc::new(DdosShield::new(shield_cfg)),
             waf,
@@ -371,6 +389,61 @@ impl EdgePop {
         self.reject_unknown_hosts.store(reject, Ordering::Relaxed);
     }
 
+    /// Enable or disable emitting `X-Aegis-*` topology/cache/WAF debug headers on public responses.
+    /// Hardened default = `false` (strips `X-Aegis-*`, `Server`, and `X-Powered-By`).
+    pub fn set_expose_debug_headers(&self, expose: bool) {
+        self.expose_debug_headers.store(expose, Ordering::Relaxed);
+    }
+
+    /// Enable or disable serving DNS-over-HTTPS at `/dns-query` (requires a loaded DNS zone).
+    /// Hardened default = `false`.
+    pub fn set_doh_enabled(&self, enabled: bool) {
+        self.doh_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Compute an authenticated `X-Aegis-Internal-Auth` header value (`<unix_ts>.<hmac_hex>`)
+    /// for gated internal endpoints like `/_aegis/health`.
+    pub fn sign_internal_auth(secret: &[u8; 32], now_secs: u64) -> String {
+        let mut mac = <HmacSha256 as Mac>::new_from_slice(secret).expect("hmac key");
+        mac.update(b"aegis-internal-v1|");
+        mac.update(now_secs.to_string().as_bytes());
+        let tag = mac.finalize().into_bytes();
+        format!("{now_secs}.{}", hex::encode(tag))
+    }
+
+    fn verify_internal_auth(&self, req: &HttpRequest) -> bool {
+        let Some(hdr) = req.header("x-aegis-internal-auth") else {
+            return false;
+        };
+        let Some((ts_str, sig_hex)) = hdr.trim().split_once('.') else {
+            return false;
+        };
+        let Ok(ts) = ts_str.parse::<u64>() else {
+            return false;
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if now.abs_diff(ts) > 60 {
+            return false;
+        }
+        let Ok(provided_bytes) = hex::decode(sig_hex.trim()) else {
+            return false;
+        };
+        if provided_bytes.len() != 32 {
+            return false;
+        }
+        let provided: [u8; 32] = provided_bytes.try_into().unwrap();
+        let mut mac =
+            <HmacSha256 as Mac>::new_from_slice(&self.internal_auth_secret.0).expect("hmac key");
+        mac.update(b"aegis-internal-v1|");
+        mac.update(ts_str.as_bytes());
+        let expected_bytes = mac.finalize().into_bytes();
+        let expected: [u8; 32] = expected_bytes.into();
+        ct_eq_32(&provided, &expected)
+    }
+
     /// Register a per-Host virtual routing rule (plus all configured aliases).
     pub fn add_vhost(&self, spec: VhostSpec) {
         let mut map = self.vhosts.write().unwrap();
@@ -424,10 +497,11 @@ impl EdgePop {
                                 if conn.complete_io(&mut stream).is_err() {
                                     return;
                                 }
+                                let tls_sni = conn.server_name().map(normalize_host_header);
                                 let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
                                 let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
                                 let mut tls_stream = StreamOwned::new(conn, stream);
-                                pop_c.handle_stream(&mut tls_stream, peer, true);
+                                pop_c.handle_stream(&mut tls_stream, peer, true, tls_sni.as_deref());
                             }
                         });
                     }
@@ -478,12 +552,18 @@ impl EdgePop {
     fn handle_tcp_connection(&self, mut stream: TcpStream, peer: SocketAddr) {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
-        self.handle_stream(&mut stream, peer, false);
+        self.handle_stream(&mut stream, peer, false, None);
     }
 
     /// Generic HTTP/1.1 Keep-Alive request loop supporting BOTH plaintext TCP
     /// and native TLS 1.3 (`rustls::StreamOwned`) streams!
-    fn handle_stream<S: Read + Write>(&self, stream: &mut S, peer: SocketAddr, is_tls: bool) {
+    fn handle_stream<S: Read + Write>(
+        &self,
+        stream: &mut S,
+        peer: SocketAddr,
+        is_tls: bool,
+        tls_sni: Option<&str>,
+    ) {
         let mut buf = Vec::with_capacity(4096);
         let mut tmp = [0u8; 4096];
 
@@ -507,6 +587,7 @@ impl EdgePop {
                                     CacheStatus::Bypass,
                                     is_tls,
                                     false,
+                                    false,
                                 );
                                 return;
                             }
@@ -520,14 +601,14 @@ impl EdgePop {
                             format!("strict HTTP parser rejected: {err}"),
                             "<raw>",
                         );
-                        let body = format!("{{\"error\":\"http_protocol_violation\",\"reason\":\"{err}\"}}");
                         self.write_http(
                             stream,
                             400,
                             &[("Content-Type", "application/json")],
-                            body.as_bytes(),
+                            b"{\"error\":\"bad_request\"}",
                             CacheStatus::Bypass,
                             is_tls,
+                            false,
                             false,
                         );
                         return;
@@ -540,7 +621,7 @@ impl EdgePop {
                     .header("connection")
                     .is_some_and(|v| v.to_ascii_lowercase().contains("close"));
 
-            self.handle_single_request(stream, peer, &req, is_tls, keep_alive);
+            self.handle_single_request(stream, peer, &req, is_tls, tls_sni, keep_alive);
             if !keep_alive {
                 break;
             }
@@ -553,10 +634,18 @@ impl EdgePop {
         peer: SocketAddr,
         req: &HttpRequest,
         is_tls: bool,
+        tls_sni: Option<&str>,
         keep_alive: bool,
     ) {
         let start = Instant::now();
         self.total_requests.fetch_add(1, Ordering::Relaxed);
+        let is_internal_authed = self.verify_internal_auth(req);
+        let expose_debug = is_internal_authed || self.expose_debug_headers.load(Ordering::Relaxed);
+        let ingress_via = if req.header("cf-ray").is_some() {
+            "cf"
+        } else {
+            "direct"
+        };
 
         // Security Hardening: NEVER trust client-supplied `X-Aegis-Client-IP`
         // headers unless explicitly enabled for controlled loopback simulations
@@ -569,24 +658,45 @@ impl EdgePop {
             peer.ip()
         };
 
-        // 1) Internal PoP Health Check (used by Maglev Anycast Front-Door)
-        if req.path == "/_aegis/health" {
+        // 1) Internal PoP Health Check — STRICTLY gated by HMAC `X-Aegis-Internal-Auth`.
+        //    Unauthenticated probes fall through to normal routing (404/421) so scanners
+        //    cannot confirm or fingerprint PoP topology.
+        if req.path == "/_aegis/health" && is_internal_authed {
             if self.is_healthy() {
                 let body = format!("{{\"pop\":\"{}\",\"region\":\"{}\",\"status\":\"ok\"}}", self.pop_id, self.region);
-                self.write_http(stream, 200, &[("Content-Type", "application/json")], body.as_bytes(), CacheStatus::Bypass, is_tls, keep_alive);
+                self.write_http(stream, 200, &[("Content-Type", "application/json")], body.as_bytes(), CacheStatus::Bypass, is_tls, keep_alive, expose_debug);
             } else {
-                self.write_http(stream, 503, &[("Content-Type", "application/json")], b"{\"status\":\"drained\"}", CacheStatus::Bypass, is_tls, keep_alive);
+                self.write_http(stream, 503, &[("Content-Type", "application/json")], b"{\"status\":\"drained\"}", CacheStatus::Bypass, is_tls, keep_alive, expose_debug);
             }
             return;
         }
 
         if !self.is_healthy() {
-            self.write_http(stream, 503, &[("Content-Type", "application/json")], b"{\"error\":\"pop_draining\"}", CacheStatus::Bypass, is_tls, keep_alive);
+            self.write_http(stream, 503, &[("Content-Type", "application/json")], b"{\"error\":\"service_unavailable\"}", CacheStatus::Bypass, is_tls, keep_alive, expose_debug);
             return;
         }
 
-        // 2) DNS-over-HTTPS (RFC 8484) directly at the edge
-        if req.path == "/dns-query" {
+        // Reject proxy-unsafe HTTP methods (`TRACE`, `CONNECT`) outright.
+        if req.method == "TRACE" || req.method == "CONNECT" {
+            self.write_http(
+                stream,
+                405,
+                &[("Content-Type", "application/json")],
+                b"{\"error\":\"method_not_allowed\"}",
+                CacheStatus::Bypass,
+                is_tls,
+                false,
+                expose_debug,
+            );
+            self.record_latency(start.elapsed().as_micros() as u64);
+            return;
+        }
+
+        // 2) DNS-over-HTTPS (RFC 8484) — ONLY active when explicitly enabled AND a real DNS zone is loaded.
+        if req.path == "/dns-query"
+            && self.doh_enabled.load(Ordering::Relaxed)
+            && self.dns.has_loaded_zone()
+        {
             match self.dns.handle_doh(&req.method, &req.query, &req.body, client_ip) {
                 Ok(wire) => {
                     self.write_http(
@@ -600,45 +710,51 @@ impl EdgePop {
                         CacheStatus::Bypass,
                         is_tls,
                         keep_alive,
+                        expose_debug,
                     );
                 }
-                Err(e) => {
-                    let msg = format!("{{\"error\":\"doh_error\",\"detail\":\"{e}\"}}");
-                    self.write_http(stream, 400, &[("Content-Type", "application/json")], msg.as_bytes(), CacheStatus::Bypass, is_tls, keep_alive);
+                Err(_) => {
+                    self.write_http(stream, 400, &[("Content-Type", "application/json")], b"{\"error\":\"bad_request\"}", CacheStatus::Bypass, is_tls, keep_alive, expose_debug);
                 }
             }
             self.record_latency(start.elapsed().as_micros() as u64);
             return;
         }
 
-        // 3) Multi-Layer DDoS & Bot Mitigation Shield
-        match self.ddos.inspect_http(
+        // 3) Multi-Layer DDoS & Bot Mitigation Shield (Host + Path-Class + PoW Bound)
+        match self.ddos.inspect_http_scoped(
             client_ip,
             req.user_agent(),
             req.header("accept").is_some(),
-            req.host().is_some(),
+            req.host(),
+            &req.path,
             req.cookie(),
         ) {
             ShieldDecision::Allow { .. } => {}
-            ShieldDecision::Challenge { bot_score, reason, token } => {
+            ShieldDecision::Challenge { bot_score, reason, token, pow_bits } => {
                 self.record_event(
                     client_ip,
                     "BOT_CHALLENGE",
-                    format!("{reason} (score={bot_score})"),
+                    format!("{reason} (score={bot_score}, pow_bits={pow_bits})"),
                     &req.path,
                 );
-                let html = challenge_html_page(&token, &req.raw_target);
+                let html = challenge_html_page(&token, pow_bits, &req.raw_target, is_tls);
+                let mut hdrs: Vec<(&str, &str)> = vec![
+                    ("Content-Type", "text/html; charset=utf-8"),
+                    ("Cache-Control", "no-store"),
+                ];
+                if expose_debug {
+                    hdrs.push(("X-Aegis-Challenge", &token));
+                }
                 self.write_http(
                     stream,
                     403,
-                    &[
-                        ("Content-Type", "text/html; charset=utf-8"),
-                        ("X-Aegis-Challenge", &token),
-                    ],
+                    &hdrs,
                     html.as_bytes(),
                     CacheStatus::Bypass,
                     is_tls,
                     keep_alive,
+                    expose_debug,
                 );
                 self.record_latency(start.elapsed().as_micros() as u64);
                 return;
@@ -646,7 +762,6 @@ impl EdgePop {
             ShieldDecision::RateLimited { retry_after_secs, scope } => {
                 self.record_event(client_ip, "RATE_LIMIT", format!("scope={scope}"), &req.path);
                 let retry = retry_after_secs.to_string();
-                let body = format!("{{\"error\":\"rate_limited\",\"scope\":\"{scope}\"}}");
                 self.write_http(
                     stream,
                     429,
@@ -654,10 +769,11 @@ impl EdgePop {
                         ("Content-Type", "application/json"),
                         ("Retry-After", &retry),
                     ],
-                    body.as_bytes(),
+                    b"{\"error\":\"rate_limited\"}",
                     CacheStatus::Bypass,
                     is_tls,
                     keep_alive,
+                    expose_debug,
                 );
                 self.record_latency(start.elapsed().as_micros() as u64);
                 return;
@@ -669,8 +785,7 @@ impl EdgePop {
                     format!("{reason} (ban={ban_remaining_secs}s)"),
                     &req.path,
                 );
-                let body = format!("{{\"error\":\"l4_dropped\",\"reason\":\"{reason}\",\"ban_secs\":{ban_remaining_secs}}}");
-                self.write_http(stream, 403, &[("Content-Type", "application/json")], body.as_bytes(), CacheStatus::Bypass, is_tls, false);
+                self.write_http(stream, 403, &[("Content-Type", "application/json")], b"{\"error\":\"forbidden\"}", CacheStatus::Bypass, is_tls, false, expose_debug);
                 self.record_latency(start.elapsed().as_micros() as u64);
                 return;
             }
@@ -681,20 +796,33 @@ impl EdgePop {
             self.vhosts.read().unwrap().get(&norm).cloned()
         });
 
-        // 3.25) Reject unknown Host headers in multi-vhost production mode
-        //       (prevents raw-IP scanners & random Host headers from polluting EdgeCache or reaching origin)
-        if vhost.is_none() && self.reject_unknown_hosts.load(Ordering::Relaxed) {
-            self.write_http(
-                stream,
-                421,
-                &[("Content-Type", "application/json")],
-                b"{\"error\":\"unknown_host\"}",
-                CacheStatus::Bypass,
-                is_tls,
-                false,
-            );
-            self.record_latency(start.elapsed().as_micros() as u64);
-            return;
+        // 3.25) Reject unknown Host headers AND cross-vhost TLS SNI/Host fronting with 421!
+        if self.reject_unknown_hosts.load(Ordering::Relaxed) {
+            let sni_mismatch = if is_tls {
+                match (tls_sni, &vhost) {
+                    (Some(sni), Some(req_vh)) => {
+                        let map = self.vhosts.read().unwrap();
+                        map.get(sni).map(|sv| sv.host != req_vh.host).unwrap_or(true)
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            if vhost.is_none() || sni_mismatch {
+                self.write_http(
+                    stream,
+                    421,
+                    &[("Content-Type", "application/json")],
+                    b"{\"error\":\"misdirected_request\"}",
+                    CacheStatus::Bypass,
+                    is_tls,
+                    false,
+                    expose_debug,
+                );
+                self.record_latency(start.elapsed().as_micros() as u64);
+                return;
+            }
         }
 
         // 3.5) Per-Host Permanent Redirect (e.g. 1-R typo domains -> canonical domain)
@@ -733,14 +861,16 @@ impl EdgePop {
                     CacheStatus::Bypass,
                     is_tls,
                     keep_alive,
+                    expose_debug,
                 );
                 let lat_us = start.elapsed().as_micros() as u64;
                 self.record_latency(lat_us);
                 if self.access_logging.load(Ordering::Relaxed) {
                     println!(
-                        "[ACCESS] pop={} proto={} ip={} host={} method={} path={} status={} lat={}us",
+                        "[ACCESS] pop={} proto={} via={} ip={} host={} method={} path={} status={} lat={}us",
                         self.pop_id,
                         if is_tls { "HTTPS" } else { "HTTP" },
+                        ingress_via,
                         client_ip,
                         req.host().unwrap_or("-"),
                         req.method,
@@ -781,25 +911,33 @@ impl EdgePop {
                     format!("score={} rules=[{}]", verdict.total_score, rules_csv),
                     &req.raw_target,
                 );
-                let body = format!(
-                    "{{\"error\":\"blocked_by_aegis_waf\",\"pop\":\"{}\",\"score\":{},\"rules\":\"{}\"}}",
-                    self.pop_id, verdict.total_score, rules_csv
-                );
+                // Non-oracle 403 response: NEVER leak rule IDs, score, or PoP topology to clients!
+                let mut hdrs: Vec<(&str, &str)> = vec![("Content-Type", "application/json")];
+                if expose_debug {
+                    hdrs.push(("X-Aegis-WAF", "BLOCKED"));
+                    hdrs.push(("X-Aegis-WAF-Rules", &rules_csv));
+                }
                 self.write_http(
                     stream,
                     403,
-                    &[
-                        ("Content-Type", "application/json"),
-                        ("X-Aegis-WAF", "BLOCKED"),
-                        ("X-Aegis-WAF-Rules", &rules_csv),
-                    ],
-                    body.as_bytes(),
+                    &hdrs,
+                    b"{\"error\":\"forbidden\"}",
                     CacheStatus::Bypass,
                     is_tls,
                     keep_alive,
+                    expose_debug,
                 );
                 self.record_latency(start.elapsed().as_micros() as u64);
                 return;
+            } else if verdict.total_score > 0 {
+                // Purple-team telemetry: surface sub-threshold and Monitor-mode WAF hits server-side
+                let rules: Vec<String> = verdict.matches.iter().map(|m| m.rule_id.clone()).collect();
+                self.record_event(
+                    client_ip,
+                    "WAF_DETECT",
+                    format!("action={:?} score={} rules=[{}]", verdict.action, verdict.total_score, rules.join(",")),
+                    &req.raw_target,
+                );
             }
         }
 
@@ -825,8 +963,10 @@ impl EdgePop {
                         .collect();
                     let gas_s = gas_used.to_string();
                     hdr_refs.push(("Content-Type", "application/json"));
-                    hdr_refs.push(("X-Aegis-Worker-Gas", &gas_s));
-                    self.write_http(stream, status, &hdr_refs, &body, CacheStatus::Bypass, is_tls, keep_alive);
+                    if expose_debug {
+                        hdr_refs.push(("X-Aegis-Worker-Gas", &gas_s));
+                    }
+                    self.write_http(stream, status, &hdr_refs, &body, CacheStatus::Bypass, is_tls, keep_alive, expose_debug);
                     self.record_latency(start.elapsed().as_micros() as u64);
                     return;
                 }
@@ -857,14 +997,16 @@ impl EdgePop {
                     keep_alive,
                     vh.download_attachments,
                     &vh.headers,
+                    expose_debug,
                 );
                 let lat_us = start.elapsed().as_micros() as u64;
                 self.record_latency(lat_us);
                 if self.access_logging.load(Ordering::Relaxed) {
                     println!(
-                        "[ACCESS] pop={} proto={} ip={} host={} method={} path={} status={} mode=direct-stream lat={}us",
+                        "[ACCESS] pop={} proto={} via={} ip={} host={} method={} path={} status={} mode=direct-stream lat={}us",
                         self.pop_id,
                         if is_tls { "HTTPS" } else { "HTTP" },
+                        ingress_via,
                         client_ip,
                         req.host().unwrap_or("-"),
                         req.method,
@@ -923,7 +1065,7 @@ impl EdgePop {
             .map(|v| v.headers.clone())
             .unwrap_or_default();
 
-        if is_cacheable_method {
+        let resp_status: u16 = if is_cacheable_method {
             let fetch_res = self.cache.get_or_fetch(&ckey, &effective_target, inm, || {
                 self.fetch_from_hidden_origin(
                     preferred_origin,
@@ -944,7 +1086,9 @@ impl EdgePop {
                             status_kind,
                             is_tls,
                             keep_alive,
+                            expose_debug,
                         );
+                        304
                     } else {
                         let mut combined: Vec<(String, String)> = cached.headers.clone();
                         combined.extend(worker_headers);
@@ -961,12 +1105,14 @@ impl EdgePop {
                             .map(|(k, v)| (k.as_str(), v.as_str()))
                             .collect();
                         let body_slice = if req.method == "HEAD" { &[][..] } else { &cached.body[..] };
-                        self.write_http(stream, cached.status, &refs, body_slice, status_kind, is_tls, keep_alive);
+                        self.write_http(stream, cached.status, &refs, body_slice, status_kind, is_tls, keep_alive, expose_debug);
+                        cached.status
                     }
                 }
                 Err(err) => {
-                    let body = format!("{{\"error\":\"bad_gateway\",\"detail\":\"{err}\"}}");
-                    self.write_http(stream, 502, &[("Content-Type", "application/json")], body.as_bytes(), CacheStatus::Bypass, is_tls, keep_alive);
+                    self.record_event(client_ip, "BAD_GATEWAY", err, &req.raw_target);
+                    self.write_http(stream, 502, &[("Content-Type", "application/json")], b"{\"error\":\"bad_gateway\"}", CacheStatus::Bypass, is_tls, keep_alive, expose_debug);
+                    502
                 }
             }
         } else {
@@ -990,26 +1136,30 @@ impl EdgePop {
                     } else {
                         &body[..]
                     };
-                    self.write_http(stream, status, &refs, body_slice, CacheStatus::Bypass, is_tls, keep_alive);
+                    self.write_http(stream, status, &refs, body_slice, CacheStatus::Bypass, is_tls, keep_alive, expose_debug);
+                    status
                 }
                 Err(err) => {
-                    let body = format!("{{\"error\":\"bad_gateway\",\"detail\":\"{err}\"}}");
-                    self.write_http(stream, 502, &[("Content-Type", "application/json")], body.as_bytes(), CacheStatus::Bypass, is_tls, keep_alive);
+                    self.record_event(client_ip, "BAD_GATEWAY", err, &req.raw_target);
+                    self.write_http(stream, 502, &[("Content-Type", "application/json")], b"{\"error\":\"bad_gateway\"}", CacheStatus::Bypass, is_tls, keep_alive, expose_debug);
+                    502
                 }
             }
-        }
+        };
 
         let lat_us = start.elapsed().as_micros() as u64;
         self.record_latency(lat_us);
         if self.access_logging.load(Ordering::Relaxed) {
             println!(
-                "[ACCESS] pop={} proto={} ip={} host={} method={} path={} lat={}us",
+                "[ACCESS] pop={} proto={} via={} ip={} host={} method={} path={} status={} lat={}us",
                 self.pop_id,
                 if is_tls { "HTTPS" } else { "HTTP" },
+                ingress_via,
                 client_ip,
                 req.host().unwrap_or("-"),
                 req.method,
                 req.raw_target,
+                resp_status,
                 lat_us
             );
         }
@@ -1089,6 +1239,7 @@ impl EdgePop {
         Err(last_err)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_http<S: Write>(
         &self,
         stream: &mut S,
@@ -1098,6 +1249,7 @@ impl EdgePop {
         cache_status: CacheStatus,
         is_tls: bool,
         keep_alive: bool,
+        expose_debug_headers: bool,
     ) {
         let reason = match status {
             200 => "OK",
@@ -1142,18 +1294,32 @@ impl EdgePop {
         } else {
             format!("Content-Length: {}\r\n", body.len())
         };
+        let debug_hdrs = if expose_debug_headers {
+            format!(
+                "X-Aegis-PoP: {} ({})\r\nX-Aegis-NodeId: {}\r\nX-Aegis-Cache: {}\r\n",
+                self.pop_id,
+                self.region,
+                self.node_id,
+                cache_status.as_header_value()
+            )
+        } else {
+            String::new()
+        };
         let mut out = format!(
-            "HTTP/1.1 {status} {reason}\r\n{cl_hdr}X-Aegis-PoP: {} ({})\r\nX-Aegis-NodeId: {}\r\nX-Aegis-Cache: {}\r\n{hsts_hdr}{conn_hdr}",
-            self.pop_id,
-            self.region,
-            self.node_id,
-            cache_status.as_header_value()
+            "HTTP/1.1 {status} {reason}\r\n{cl_hdr}{debug_hdrs}{hsts_hdr}{conn_hdr}"
         );
         for (k, v) in headers {
             if k.eq_ignore_ascii_case("content-length")
                 || k.eq_ignore_ascii_case("connection")
                 || !is_safe_header_token(k)
                 || !is_safe_header_token(v)
+            {
+                continue;
+            }
+            if !expose_debug_headers
+                && (k.eq_ignore_ascii_case("server")
+                    || k.eq_ignore_ascii_case("x-powered-by")
+                    || k.to_ascii_lowercase().starts_with("x-aegis-"))
             {
                 continue;
             }

@@ -188,7 +188,9 @@ fn production_tls13_keepalive_real_upstream_origin_and_acme_redirect() {
     let (st1, hdr1, body1) = read_one_http_response(&mut tls_stream, &mut leftover);
     assert_eq!(st1, 200);
     assert!(hdr1.contains("Strict-Transport-Security:"));
-    assert!(hdr1.contains("X-Aegis-Cache: MISS"));
+    assert!(!hdr1.contains("X-Aegis-PoP:"), "public production PoP must not leak topology headers");
+    assert!(!hdr1.contains("X-Aegis-NodeId:"), "public production PoP must not leak NodeId");
+    assert!(!hdr1.contains("X-Aegis-Cache:"), "public production PoP must not leak cache debug header");
     assert!(hdr1.contains("Connection: keep-alive"));
     assert_eq!(String::from_utf8_lossy(&body1), "{\"site\":\"guerrillacite.com\",\"real_backend_hit\":1}");
 
@@ -197,11 +199,11 @@ fn production_tls13_keepalive_real_upstream_origin_and_acme_redirect() {
         .write_all(b"GET /cases/42 HTTP/1.1\r\nHost: guerrillacite.com\r\nUser-Agent: Mozilla/5.0\r\nAccept: */*\r\n\r\n")
         .unwrap();
     tls_stream.flush().unwrap();
-    let (st2, hdr2, body2) = read_one_http_response(&mut tls_stream, &mut leftover);
+    let (st2, _hdr2, body2) = read_one_http_response(&mut tls_stream, &mut leftover);
     assert_eq!(st2, 200);
-    assert!(hdr2.contains("X-Aegis-Cache: HIT"));
     assert_eq!(body1, body2);
     assert_eq!(backend_hits.load(Ordering::SeqCst), 1, "cache HIT must not touch real backend");
+    assert_eq!(pop.telemetry().cache_hits, 1);
 
     // Req #3 (SAME TLS 1.3 socket!): Zero-origin Aegis-Workers isolate!
     tls_stream
@@ -217,9 +219,10 @@ fn production_tls13_keepalive_real_upstream_origin_and_acme_redirect() {
         .write_all(b"GET /search?q=1%20UNION%20SELECT%201 HTTP/1.1\r\nHost: guerrillacite.com\r\nUser-Agent: Mozilla/5.0\r\nAccept: */*\r\nConnection: close\r\n\r\n")
         .unwrap();
     tls_stream.flush().unwrap();
-    let (st4, hdr4, _) = read_one_http_response(&mut tls_stream, &mut leftover);
+    let (st4, hdr4, body4) = read_one_http_response(&mut tls_stream, &mut leftover);
     assert_eq!(st4, 403);
-    assert!(hdr4.contains("X-Aegis-WAF: BLOCKED"));
+    assert!(!hdr4.contains("X-Aegis-WAF"), "WAF 403 must not leak WAF debug headers on public PoP");
+    assert_eq!(String::from_utf8_lossy(&body4), "{\"error\":\"forbidden\"}");
 
     // 5) Test :80 ACME HTTP-01 Challenge Responder + 301 HTTPS Redirect
     let acme = AcmeHttpRedirectServer::spawn("127.0.0.1:0".parse().unwrap(), 443, None).unwrap();
@@ -737,7 +740,7 @@ fn production_multidomain_sni_vhosts_streaming_range_redirects_and_headers() {
         b"GET /latest.json HTTP/1.1\r\nHost: downloads.guerrillacite.com\r\nUser-Agent: GuerrillaCite-Updater/1.3.2\r\nAccept: */*\r\nConnection: close\r\n\r\n",
     );
     assert_eq!(st_lat, 200);
-    assert!(hdr_lat.contains("X-Aegis-Cache: DIRECT-STREAM"));
+    assert!(!hdr_lat.contains("X-Aegis-"), "direct-stream vhost must not leak X-Aegis-* headers");
     assert_eq!(body_lat, b"{\"version\":\"1.3.2\"}");
 
     let (st_rng, hdr_rng, body_rng) = tls_fetch(

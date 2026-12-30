@@ -554,3 +554,405 @@ fn audit_v03_blocks_waf_bypass_prefix_smuggling_unknown_hosts_open_redirects_and
     pop.shutdown();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn audit_v04_external_pentest_remediations_f5_f9_f10_f11_f12_f13_f14() {
+    use std::collections::HashMap;
+    use std::fs;
+
+    use aegis_ddos::{solve_challenge_pow, ShieldConfig};
+    use aegis_dns::base64url_encode;
+    use aegis_edge::config::{PopConfig, VhostSpec};
+    use aegis_edge::http_client::send_raw_http;
+    use aegis_edge::pop::EdgePop;
+    use aegis_edge::tls::TlsManager;
+    use aegis_tunnel::{TunnelHttpResponse, TunnelKeypair, TunnelOriginHandle};
+    use rustls::pki_types::{CertificateDer, ServerName};
+    use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+
+    let pop_id = NewnetIdentity::generate("pop-v04-audit");
+    let orig_id = NewnetIdentity::generate("orig-v04-audit");
+    let pq_psk = [0xC1u8; 32];
+    let gossip_secret = [0xC2u8; 32];
+    let mut allowed = HashMap::new();
+    allowed.insert("orig-v04-audit".to_string(), orig_id.x25519_pub());
+
+    // Empty DNS engine (no custom records loaded) -> F13 DoH must NOT answer!
+    let dns = Arc::new(DnsEngine::new("guerrillalawfare.legal"));
+    assert!(!dns.has_loaded_zone());
+
+    // Default PopConfig must disable DNS/5353, DoH, and debug headers
+    let default_cfg = PopConfig::parse_str("").unwrap();
+    assert!(default_cfg.dns_udp_bind.is_empty());
+    assert!(default_cfg.dns_tcp_bind.is_empty());
+    assert!(!default_cfg.enable_doh);
+    assert!(!default_cfg.expose_debug_headers);
+    assert_eq!(default_cfg.challenge_ttl_secs, 120);
+    assert_eq!(default_cfg.challenge_pow_bits, 16);
+
+    let mut shield_cfg = ShieldConfig::default();
+    shield_cfg.challenge_pow_bits = 12; // fast deterministic PoW in CI while proving non-trivial work
+    let pop = EdgePop::spawn(
+        "pop-onprem-standby",
+        &pop_id.node_id,
+        "us-home-standby",
+        "127.0.0.1:0".parse().unwrap(),
+        TunnelKeypair::from_newnet_identity(&pop_id),
+        allowed,
+        pq_psk,
+        gossip_secret,
+        Arc::clone(&dns),
+        shield_cfg,
+        false,
+    )
+    .unwrap();
+    pop.set_worker_enabled(false);
+    pop.set_reject_unknown_hosts(true);
+
+    let mut vh_legal = VhostSpec::new("guerrillalawfare.legal");
+    vh_legal.origin = Some("orig-v04-audit".into());
+    pop.add_vhost(vh_legal);
+
+    let mut vh_bill = VhostSpec::new("billing.guerrillacite.com");
+    vh_bill.origin = Some("orig-v04-audit".into());
+    vh_bill.cache = false;
+    pop.add_vhost(vh_bill);
+
+    let orig = TunnelOriginHandle::connect(
+        "orig-v04-audit",
+        pop.tunnel.local_addr,
+        TunnelKeypair::from_newnet_identity(&orig_id),
+        pop_id.x25519_pub(),
+        pq_psk,
+        |req| {
+            let path = req.target.split('?').next().unwrap_or(&req.target);
+            if path == "/" || path == "/api/ok" {
+                TunnelHttpResponse {
+                    req_id: req.req_id,
+                    status: 200,
+                    headers: vec![
+                        ("Content-Type".into(), "application/json".into()),
+                        ("Server".into(), "uvicorn".into()),
+                        ("X-Powered-By".into(), "FastAPI".into()),
+                    ],
+                    body: b"{\"ok\":true}".to_vec(),
+                }
+            } else {
+                TunnelHttpResponse {
+                    req_id: req.req_id,
+                    status: 404,
+                    headers: vec![("Content-Type".into(), "application/json".into())],
+                    body: b"{\"error\":\"Not found\"}".to_vec(),
+                }
+            }
+        },
+    )
+    .unwrap();
+
+    // [F5] Public response strips ALL X-Aegis-* headers AND upstream Server/X-Powered-By!
+    let r_pub = http_request(
+        pop.http_addr,
+        "GET",
+        "/",
+        &[
+            ("Host", "guerrillalawfare.legal"),
+            ("User-Agent", "Mozilla/5.0"),
+            ("Accept", "*/*"),
+        ],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(r_pub.status, 200);
+    assert!(r_pub.header("x-aegis-pop").is_none());
+    assert!(r_pub.header("x-aegis-nodeid").is_none());
+    assert!(r_pub.header("x-aegis-cache").is_none());
+    assert!(r_pub.header("server").is_none());
+    assert!(r_pub.header("x-powered-by").is_none());
+
+    // [F9] Unauthenticated `/_aegis/health` falls through to 404 (no PoP/region disclosure!)
+    let r_health_unauth = http_request(
+        pop.http_addr,
+        "GET",
+        "/_aegis/health",
+        &[
+            ("Host", "guerrillalawfare.legal"),
+            ("User-Agent", "Mozilla/5.0"),
+            ("Accept", "*/*"),
+        ],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(r_health_unauth.status, 404);
+    assert!(!r_health_unauth.body_text().contains("pop-onprem-standby"));
+    assert!(!r_health_unauth.body_text().contains("us-home-standby"));
+
+    // Forged or stale HMAC on `/_aegis/health` also falls through to 404
+    let stale_auth = EdgePop::sign_internal_auth(&gossip_secret, 1_000_000);
+    let r_health_stale = http_request(
+        pop.http_addr,
+        "GET",
+        "/_aegis/health",
+        &[
+            ("Host", "guerrillalawfare.legal"),
+            ("User-Agent", "Mozilla/5.0"),
+            ("Accept", "*/*"),
+            ("X-Aegis-Internal-Auth", &stale_auth),
+        ],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(r_health_stale.status, 404);
+
+    // Valid HMAC on `/_aegis/health` returns 200 JSON!
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let valid_auth = EdgePop::sign_internal_auth(&gossip_secret, now_secs);
+    let r_health_ok = http_request(
+        pop.http_addr,
+        "GET",
+        "/_aegis/health",
+        &[
+            ("Host", "guerrillalawfare.legal"),
+            ("User-Agent", "Mozilla/5.0"),
+            ("Accept", "*/*"),
+            ("X-Aegis-Internal-Auth", &valid_auth),
+        ],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(r_health_ok.status, 200);
+    assert!(r_health_ok.body_text().contains("\"status\":\"ok\""));
+
+    // [F13] Dead DoH `/dns-query` is disabled by default -> returns 404 (not 200 NXDOMAIN)
+    let q = build_query(0x1111, "guerrillalawfare.legal", QTYPE_A, false);
+    let r_doh_off = http_request(
+        pop.http_addr,
+        "GET",
+        &format!("/dns-query?dns={}", base64url_encode(&q)),
+        &[
+            ("Host", "guerrillalawfare.legal"),
+            ("User-Agent", "Mozilla/5.0"),
+            ("Accept", "*/*"),
+        ],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(r_doh_off.status, 404);
+    // Even if `doh_enabled` is flipped on, empty zone still refuses serving dead NXDOMAIN DoH!
+    pop.set_doh_enabled(true);
+    let r_doh_empty = http_request(
+        pop.http_addr,
+        "GET",
+        &format!("/dns-query?dns={}", base64url_encode(&q)),
+        &[
+            ("Host", "guerrillalawfare.legal"),
+            ("User-Agent", "Mozilla/5.0"),
+            ("Accept", "*/*"),
+        ],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(r_doh_empty.status, 404);
+    pop.set_doh_enabled(false);
+
+    // [F10 + F12] WAF blocks tautology, SSTI, triple-encoding with GENERIC 403 (zero oracle!)
+    for payload in [
+        "/?q='%3D'1",
+        "/?q=%7B%7B7*7%7D%7D",
+        "/?q=${7*7}",
+        "/?q=%25252e%25252e%25252fetc%25252fpasswd",
+    ] {
+        pop.ddos.clear_bans();
+        let r_waf = http_request(
+            pop.http_addr,
+            "GET",
+            payload,
+            &[
+                ("Host", "guerrillalawfare.legal"),
+                ("User-Agent", "Mozilla/5.0"),
+                ("Accept", "*/*"),
+            ],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(r_waf.status, 403, "payload {payload} MUST be blocked");
+        assert_eq!(r_waf.body_text(), "{\"error\":\"forbidden\"}");
+        assert!(r_waf.header("x-aegis-waf").is_none());
+        assert!(r_waf.header("x-aegis-waf-rules").is_none());
+    }
+    // Confirm server-side security event log still captured detailed rule IDs!
+    assert!(
+        pop.recent_events().iter().any(|e| e.kind == "WAF_BLOCK" && e.detail.contains("rules=[")),
+        "server-side WAF_BLOCK event must record full rule details"
+    );
+
+    // [F11] Challenge page NEVER hands out pre-solved cookie and requires PoW + host/path binding
+    pop.ddos.clear_bans();
+    let r_ch = http_request(
+        pop.http_addr,
+        "GET",
+        "/api/ok",
+        &[
+            ("Host", "billing.guerrillacite.com"),
+            ("User-Agent", "sqlmap/1.8"),
+            ("Accept", "*/*"),
+        ],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(r_ch.status, 403);
+    assert!(r_ch.header("x-aegis-challenge").is_none());
+    let ch_html = r_ch.body_text();
+    assert!(!ch_html.contains("Retry with header:"));
+    assert!(!ch_html.contains("Wegman-Carter"));
+    // Extract the unsolved challenge seed `var c="..."` from the JS PoW page
+    let marker = "var c=\"";
+    let start_i = ch_html.find(marker).expect("challenge seed in JS") + marker.len();
+    let end_i = ch_html[start_i..].find('"').expect("end quote") + start_i;
+    let seed = &ch_html[start_i..end_i];
+
+    // Unsolved replay fails (403)
+    let r_replay_raw = http_request(
+        pop.http_addr,
+        "GET",
+        "/api/ok",
+        &[
+            ("Host", "billing.guerrillacite.com"),
+            ("User-Agent", "sqlmap/1.8"),
+            ("Accept", "*/*"),
+            ("Cookie", &format!("__aegis_chk={seed}")),
+        ],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(r_replay_raw.status, 403);
+
+    // Solved PoW passes on matching host+path-class, fails on DIFFERENT host!
+    let solved = solve_challenge_pow(seed, 12);
+    let r_pow_ok = http_request(
+        pop.http_addr,
+        "GET",
+        "/api/ok",
+        &[
+            ("Host", "billing.guerrillacite.com"),
+            ("User-Agent", "sqlmap/1.8"),
+            ("Accept", "*/*"),
+            ("Cookie", &format!("__aegis_chk={solved}")),
+        ],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(r_pow_ok.status, 200);
+
+    let r_pow_other_host = http_request(
+        pop.http_addr,
+        "GET",
+        "/api/ok",
+        &[
+            ("Host", "guerrillalawfare.legal"),
+            ("User-Agent", "sqlmap/1.8"),
+            ("Accept", "*/*"),
+            ("Cookie", &format!("__aegis_chk={solved}")),
+        ],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(r_pow_other_host.status, 403, "cross-host PoW replay MUST fail");
+
+    // [F14] TRACE rejected with 405; smuggling returns generic 400; cross-vhost TLS SNI mismatch returns 421!
+    pop.ddos.clear_bans();
+    let r_trace = http_request(
+        pop.http_addr,
+        "TRACE",
+        "/",
+        &[
+            ("Host", "guerrillalawfare.legal"),
+            ("User-Agent", "Mozilla/5.0"),
+            ("Accept", "*/*"),
+        ],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(r_trace.status, 405);
+
+    let r_smug = send_raw_http(
+        pop.http_addr,
+        b"POST / HTTP/1.1\r\nHost: guerrillalawfare.legal\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    assert_eq!(r_smug.status, 400);
+    assert_eq!(r_smug.body_text(), "{\"error\":\"bad_request\"}");
+
+    // Cross-vhost TLS SNI fronting: SNI=guerrillalawfare.legal + Host=billing.guerrillacite.com -> 421!
+    let (tls_mgr, cert_pem, _) = TlsManager::generate_self_signed(&[
+        "guerrillalawfare.legal".into(),
+        "billing.guerrillacite.com".into(),
+    ])
+    .unwrap();
+    let https_addr = pop
+        .attach_tls_listener("127.0.0.1:0".parse().unwrap(), Arc::new(tls_mgr))
+        .unwrap();
+    let mut roots = RootCertStore::empty();
+    let mut rdr = std::io::BufReader::new(cert_pem.as_bytes());
+    for cert in rustls_pemfile::certs(&mut rdr) {
+        let c: CertificateDer<'static> = cert.unwrap();
+        roots.add(c).unwrap();
+    }
+    #[allow(deprecated)]
+    let client_cfg = Arc::new(
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+    let tcp = TcpStream::connect(https_addr).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let conn = ClientConnection::new(
+        client_cfg,
+        ServerName::try_from("guerrillalawfare.legal").unwrap(),
+    )
+    .unwrap();
+    let mut tls_stream = StreamOwned::new(conn, tcp);
+    tls_stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: billing.guerrillacite.com\r\nUser-Agent: Mozilla/5.0\r\nAccept: */*\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    tls_stream.flush().unwrap();
+    let mut resp_buf = Vec::new();
+    let _ = tls_stream.read_to_end(&mut resp_buf);
+    let resp_str = String::from_utf8_lossy(&resp_buf);
+    assert!(
+        resp_str.starts_with("HTTP/1.1 421 Misdirected Request"),
+        "cross-vhost TLS SNI/Host fronting MUST return 421, got: {resp_str}"
+    );
+
+    // [F6] Custom static `404.html` served with HTTP 404 + `_headers`
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp_static = std::env::temp_dir().join(format!("aegis_v04_404_{ts}"));
+    fs::create_dir_all(&tmp_static).unwrap();
+    fs::write(tmp_static.join("404.html"), "<h1>Custom 404</h1>").unwrap();
+    fs::write(tmp_static.join("_headers"), "/*\n  X-Frame-Options: DENY\n").unwrap();
+    let r404 = aegis_edge::origin_proxy::serve_static_dir(
+        &tmp_static,
+        aegis_tunnel::TunnelHttpRequest {
+            req_id: 99,
+            method: "GET".into(),
+            target: "/does-not-exist".into(),
+            headers: vec![],
+            body: vec![],
+        },
+    );
+    assert_eq!(r404.status, 404);
+    assert_eq!(r404.body, b"<h1>Custom 404</h1>");
+    assert!(r404.headers.iter().any(|(k, v)| k == "X-Frame-Options" && v == "DENY"));
+    let _ = fs::remove_dir_all(&tmp_static);
+
+    orig.stop();
+    pop.shutdown();
+}

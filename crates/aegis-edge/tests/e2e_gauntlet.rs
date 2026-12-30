@@ -6,6 +6,7 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Duration;
 
+use aegis_ddos::{solve_challenge_pow, ShieldConfig};
 use aegis_dns::{
     base64url_encode, build_query, decode_response, verify_response_rrsig, QTYPE_A, QTYPE_ANY,
     RCODE_NOERROR, RCODE_NXDOMAIN, RCODE_REFUSED,
@@ -142,7 +143,8 @@ fn full_local_cloudflare_competitor_gauntlet() {
     .unwrap();
     assert_eq!(r_smug.status, 400);
 
-    // Malicious Bot receives stateless cryptographic challenge, then passes with signed cookie!
+    // Malicious Bot receives stateless cryptographic PoW challenge:
+    // raw unsolved replay MUST fail; solving PoW unlocks matching (ip, ua, host, path_class)!
     let r_bot = http_request(
         edge,
         "GET",
@@ -156,8 +158,29 @@ fn full_local_cloudflare_competitor_gauntlet() {
     )
     .unwrap();
     assert_eq!(r_bot.status, 403);
-    let token = r_bot.header("x-aegis-challenge").expect("challenge token").to_string();
-    let cookie = format!("__aegis_chk={token}");
+    assert!(!r_bot.body_text().contains("Retry with header:"));
+    let seed = r_bot.header("x-aegis-challenge").expect("challenge seed").to_string();
+
+    // Unsolved challenge seed replay MUST be rejected (403)
+    let raw_cookie = format!("__aegis_chk={seed}");
+    let r_unsolved = http_request(
+        edge,
+        "GET",
+        "/api/catalog",
+        &[
+            ("User-Agent", "sqlmap/1.8"),
+            ("X-Aegis-Client-IP", "203.0.113.88"),
+            ("X-Force-PoP", "iad-01"),
+            ("Cookie", &raw_cookie),
+        ],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(r_unsolved.status, 403, "raw unsolved challenge seed MUST be rejected");
+
+    // Solving SHA-256 Proof-of-Work unlocks access on matching host + path-class
+    let solved = solve_challenge_pow(&seed, ShieldConfig::default().challenge_pow_bits);
+    let cookie = format!("__aegis_chk={solved}");
     let r_solved = http_request(
         edge,
         "GET",
@@ -171,7 +194,23 @@ fn full_local_cloudflare_competitor_gauntlet() {
         &[],
     )
     .unwrap();
-    assert_eq!(r_solved.status, 200, "valid challenge cookie should unlock access");
+    assert_eq!(r_solved.status, 200, "PoW-solved challenge cookie should unlock access");
+
+    // Same solved cookie replayed on a DIFFERENT path class (api -> static `/`) MUST fail!
+    let r_wrong_path = http_request(
+        edge,
+        "GET",
+        "/",
+        &[
+            ("User-Agent", "sqlmap/1.8"),
+            ("X-Aegis-Client-IP", "203.0.113.88"),
+            ("X-Force-PoP", "iad-01"),
+            ("Cookie", &cookie),
+        ],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(r_wrong_path.status, 403, "cross-path-class replay MUST be rejected");
 
     // Same cookie replayed from a DIFFERENT IP MUST fail!
     let r_stolen = http_request(

@@ -218,10 +218,14 @@ pub struct PopConfig {
     pub under_attack_mode: bool,
     pub trust_client_ip_headers: bool,
     pub reject_unknown_hosts: Option<bool>,
+    pub expose_debug_headers: bool,
+    pub enable_doh: bool,
     pub origin_timeout_secs: u64,
     pub enable_default_worker: bool,
     pub per_ip_rps: u64,
     pub per_ip_burst: u64,
+    pub challenge_ttl_secs: u64,
+    pub challenge_pow_bits: u8,
     pub allowed_origins: HashMap<String, String>, // origin_id -> x25519_pub_hex
     pub vhosts: Vec<VhostSpec>,
     pub dns_records: Vec<DnsRecordSpec>,
@@ -238,7 +242,7 @@ impl PopConfig {
             http_bind: "0.0.0.0:80".into(),
             https_bind: "0.0.0.0:443".into(),
             tunnel_bind: "0.0.0.0:7443".into(),
-            dns_udp_bind: "0.0.0.0:5353".into(),
+            dns_udp_bind: String::new(),
             dns_tcp_bind: String::new(),
             dash_bind: "127.0.0.1:8888".into(),
             cert_pem: String::new(),
@@ -253,10 +257,14 @@ impl PopConfig {
             under_attack_mode: false,
             trust_client_ip_headers: false,
             reject_unknown_hosts: None,
+            expose_debug_headers: false,
+            enable_doh: false,
             origin_timeout_secs: 15,
             enable_default_worker: false,
             per_ip_rps: 200,
             per_ip_burst: 400,
+            challenge_ttl_secs: 120,
+            challenge_pow_bits: 16,
             allowed_origins: HashMap::new(),
             vhosts: Vec::new(),
             dns_records: Vec::new(),
@@ -318,6 +326,8 @@ impl PopConfig {
                     "region" => cfg.region = val,
                     "trust_client_ip_headers" => cfg.trust_client_ip_headers = val == "true",
                     "reject_unknown_hosts" => cfg.reject_unknown_hosts = Some(val == "true"),
+                    "expose_debug_headers" => cfg.expose_debug_headers = val == "true",
+                    "enable_doh" => cfg.enable_doh = val == "true",
                     "origin_timeout_secs" => cfg.origin_timeout_secs = val.parse().unwrap_or(15),
                     "enable_default_worker" => cfg.enable_default_worker = val == "true",
                     _ => {}
@@ -374,12 +384,15 @@ impl PopConfig {
                     "under_attack_mode" => cfg.under_attack_mode = val == "true",
                     "per_ip_rps" => cfg.per_ip_rps = val.parse().unwrap_or(200),
                     "per_ip_burst" => cfg.per_ip_burst = val.parse().unwrap_or(400),
+                    "challenge_ttl_secs" => cfg.challenge_ttl_secs = val.parse().unwrap_or(120),
+                    "challenge_pow_bits" => cfg.challenge_pow_bits = val.parse().unwrap_or(16),
                     _ => {}
                 },
                 "origins" => {
                     cfg.allowed_origins.insert(key.to_string(), val);
                 }
                 "dns" => match key {
+                    "enable_doh" => cfg.enable_doh = val == "true",
                     "record" => {
                         // Format: "name | TYPE | ttl | value"
                         let parts: Vec<&str> = val.split('|').map(str::trim).collect();
@@ -635,14 +648,17 @@ pub fn init_site_bundle(
          pop_id = \"pop-primary\"\n\
          region = \"us-east\"\n\
          trust_client_ip_headers = false\n\
+         expose_debug_headers = false\n\
+         enable_doh = false\n\
          origin_timeout_secs = 15\n\
          enable_default_worker = false\n\n\
          [listen]\n\
          http_bind = \"0.0.0.0:80\"\n\
          https_bind = \"0.0.0.0:443\"\n\
          tunnel_bind = \"0.0.0.0:7443\"\n\
-         dns_udp_bind = \"0.0.0.0:5353\"\n\
-         dns_tcp_bind = \"0.0.0.0:5353\"\n\
+         # Leave DNS bindings empty unless self-hosting authoritative DNS:\n\
+         dns_udp_bind = \"\"\n\
+         dns_tcp_bind = \"\"\n\
          dash_bind = \"127.0.0.1:8888\"\n\n\
          [tls]\n\
          cert_pem = \"{}\"\n\
@@ -661,6 +677,8 @@ pub fn init_site_bundle(
          [ddos]\n\
          per_ip_rps = 200\n\
          per_ip_burst = 400\n\
+         challenge_ttl_secs = 120\n\
+         challenge_pow_bits = 16\n\
          under_attack_mode = false\n\n\
          [dns]\n\
          record = \"{domain} | A | 300 | {edge_public_ip}\"\n\

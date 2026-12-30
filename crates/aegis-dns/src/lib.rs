@@ -526,6 +526,7 @@ pub struct DnsEngine {
     records: RwLock<HashMap<(String, u16), Vec<DnsRecord>>>,
     anycast_hosts: RwLock<HashMap<String, Vec<AnycastTarget>>>,
     blocklist: RwLock<HashSet<String>>,
+    has_custom_records: AtomicBool,
     rrl_window: Mutex<HashMap<IpAddr, (u64, u32)>>,
     rrl_limit_per_sec: u32,
     total_queries: AtomicU64,
@@ -552,6 +553,7 @@ impl DnsEngine {
             records: RwLock::new(HashMap::new()),
             anycast_hosts: RwLock::new(HashMap::new()),
             blocklist: RwLock::new(HashSet::new()),
+            has_custom_records: AtomicBool::new(false),
             rrl_window: Mutex::new(HashMap::new()),
             rrl_limit_per_sec: 1000,
             total_queries: AtomicU64::new(0),
@@ -561,22 +563,29 @@ impl DnsEngine {
             blocked_nxdomain: AtomicU64::new(0),
             rrl_dropped: AtomicU64::new(0),
         };
-        // Automatically publish DNSKEY for the zone apex
-        eng.add_record(DnsRecord {
-            name: zone_norm.clone(),
-            ttl: 3600,
-            rdata: RData::DnsKey {
-                flags: 257, // KSK/ZSK
-                protocol: 3,
-                algorithm: DNSSEC_ALG_ED25519,
-                public_key: pub_bytes,
-            },
-        });
-        eng.add_record(DnsRecord {
-            name: zone_norm.clone(),
-            ttl: 3600,
-            rdata: RData::Ns(format!("ns1.{zone_norm}")),
-        });
+        // Automatically publish DNSKEY and NS for the zone apex without marking custom zone loaded
+        {
+            let mut map = eng.records.write().unwrap();
+            map.entry((zone_norm.clone(), QTYPE_DNSKEY))
+                .or_default()
+                .push(DnsRecord {
+                    name: zone_norm.clone(),
+                    ttl: 3600,
+                    rdata: RData::DnsKey {
+                        flags: 257, // KSK/ZSK
+                        protocol: 3,
+                        algorithm: DNSSEC_ALG_ED25519,
+                        public_key: pub_bytes,
+                    },
+                });
+            map.entry((zone_norm.clone(), QTYPE_NS))
+                .or_default()
+                .push(DnsRecord {
+                    name: zone_norm.clone(),
+                    ttl: 3600,
+                    rdata: RData::Ns(format!("ns1.{zone_norm}")),
+                });
+        }
         eng
     }
 
@@ -584,12 +593,22 @@ impl DnsEngine {
         self.signing_key.verifying_key()
     }
 
+    /// Returns `true` only if at least one user-configured DNS record or Anycast
+    /// target has been loaded (excluding default apex DNSKEY/NS bootstrap entries).
+    pub fn has_loaded_zone(&self) -> bool {
+        self.has_custom_records.load(Ordering::Relaxed)
+    }
+
     pub fn add_record(&self, rec: DnsRecord) {
         let key = (normalize_domain(&rec.name), rec.rdata.rtype());
         self.records.write().unwrap().entry(key).or_default().push(rec);
+        self.has_custom_records.store(true, Ordering::Relaxed);
     }
 
     pub fn set_anycast_targets(&self, hostname: &str, targets: Vec<AnycastTarget>) {
+        if !targets.is_empty() {
+            self.has_custom_records.store(true, Ordering::Relaxed);
+        }
         self.anycast_hosts
             .write()
             .unwrap()

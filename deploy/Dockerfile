@@ -10,6 +10,6 @@ COPY --from=builder /src/target/release/aegis-pop /usr/local/bin/aegis-pop
 COPY --from=builder /src/target/release/aegis-origin /usr/local/bin/aegis-origin
 COPY --from=builder /src/target/release/aegis-cluster /usr/local/bin/aegis-cluster
 COPY --from=builder /src/target/release/aegis-ctl /usr/local/bin/aegis-ctl
-EXPOSE 80/tcp 443/tcp 7443/udp 5353/udp 5353/tcp
+EXPOSE 80/tcp 443/tcp 7443/udp
 ENTRYPOINT ["/usr/local/bin/aegis-pop"]
 CMD ["--config", "/etc/redeemedaegis/aegis-pop.toml"]

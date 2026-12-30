@@ -68,10 +68,12 @@ dependencies = [
  "aegis-workers",
  "ed25519-dalek",
  "hex",
+ "hmac 0.12.1",
  "rand",
  "rcgen",
  "rustls",
  "rustls-pemfile",
+ "sha2 0.10.9",
 ]
 
 [[package]]

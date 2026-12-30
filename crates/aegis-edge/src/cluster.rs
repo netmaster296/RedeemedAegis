@@ -174,6 +174,9 @@ impl AegisCluster {
                 cfg.trust_client_ip_headers,
             )
             .map_err(|e| format!("pop {id} bind failed: {e}"))?;
+            // Local 127.0.0.1 demo/NOC cluster opts into debug telemetry headers and DoH
+            pop.set_expose_debug_headers(true);
+            pop.set_doh_enabled(true);
             identity_directory
                 .register_certified(id, pop_ident.ed_pub(), &pop_cert, Some(pop.tunnel.local_addr))
                 .map_err(|e| format!("pop {id} NEWNET-CERT1 verify failed: {e:?}"))?;
