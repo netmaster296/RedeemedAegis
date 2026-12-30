@@ -29,7 +29,8 @@ use aegis_tunnel::{
     CircuitBreaker, GossipAuth, GossipOp, MaglevRing, TunnelEdge, TunnelKeypair,
 };
 use aegis_waf::{
-    parse_http_request, CustomRule, HttpRequest, ParseError, WafAction, WafEngine, WafMode,
+    find_header_end, parse_http_request, CustomRule, HttpRequest, ParseError, WafAction, WafEngine,
+    WafMode,
 };
 use aegis_workers::{
     compile_script, CompiledWorker, WorkerOutcome, WorkerRequest, WorkerRuntime,
@@ -48,12 +49,19 @@ impl Drop for ZeroizedSecret {
     }
 }
 
-use crate::config::VhostSpec;
+use crate::config::{parse_loopback_http_stream_url, VhostSpec};
 use crate::origin_proxy::{normalize_host_header, stream_static_file_http};
 use crate::tls::TlsManager;
 
 const MAX_KEEPALIVE_REQS: usize = 256;
 const MAX_CONCURRENT_CONNS: usize = 1024;
+const UPSTREAM_STREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const UPSTREAM_STREAM_HEADER_DEADLINE: Duration = Duration::from_secs(10);
+const UPSTREAM_STREAM_CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
+const UPSTREAM_STREAM_MAX_HEADER_BYTES: usize = 8 * 1024;
+const UPSTREAM_STREAM_MAX_HEADER_COUNT: usize = 64;
+const UPSTREAM_STREAM_BUF_SIZE: usize = 64 * 1024;
+const UPSTREAM_STREAM_MAX_TARGET_LEN: usize = 4096;
 
 struct ActiveConnGuard(Arc<AtomicUsize>);
 impl Drop for ActiveConnGuard {
@@ -77,6 +85,134 @@ fn try_acquire_conn_slot(counter: &Arc<AtomicUsize>) -> Option<ActiveConnGuard> 
 
 fn is_safe_header_token(s: &str) -> bool {
     !s.is_empty() && !s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+}
+
+fn is_printable_ascii_header_val(s: &str) -> bool {
+    !s.bytes().any(|b| !(0x20..=0x7E).contains(&b))
+}
+
+fn is_valid_http_header_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Strictly validate an inbound RFC 9110 `Host` header value for
+/// `upstream_http_stream` vhosts, returning the canonical lowercase host
+/// (without `:port`).
+///
+/// Rejects trailing dots (`example.com.`), userinfo (`@`), invalid/non-canonical
+/// ports (`:notaport`, `:0`, `:080`, `:+80`), control/whitespace bytes, and
+/// malformed DNS labels or bracketed IPv6 literals.
+fn parse_strict_inbound_host(raw: &str) -> Option<String> {
+    if raw.is_empty()
+        || raw.len() > 260
+        || raw.bytes().any(|b| !(0x21..=0x7E).contains(&b))
+        || raw.contains(['@', '/', '?', '#', '\\'])
+    {
+        return None;
+    }
+    let check_port = |p: &str| -> bool {
+        if p.is_empty() || p.starts_with('0') || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        p.parse::<u16>().is_ok_and(|port| port >= 1)
+    };
+
+    if let Some(rest) = raw.strip_prefix('[') {
+        let (addr_str, after) = rest.split_once(']')?;
+        addr_str.parse::<std::net::Ipv6Addr>().ok()?;
+        if !after.is_empty() {
+            let port_str = after.strip_prefix(':')?;
+            if !check_port(port_str) {
+                return None;
+            }
+        }
+        return Some(format!("[{}]", addr_str.to_ascii_lowercase()));
+    }
+
+    let host_part = if let Some((h, port_str)) = raw.split_once(':') {
+        if !check_port(port_str) {
+            return None;
+        }
+        h
+    } else {
+        raw
+    };
+
+    if host_part.is_empty()
+        || host_part.len() > 253
+        || host_part.starts_with('.')
+        || host_part.ends_with('.')
+    {
+        return None;
+    }
+    for label in host_part.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return None;
+        }
+        let bytes = label.as_bytes();
+        if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+            return None;
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            return None;
+        }
+    }
+    Some(host_part.to_ascii_lowercase())
+}
+
+fn canonical_allowed_stream_header(name: &str) -> Option<&'static str> {
+    if name.eq_ignore_ascii_case("content-type") {
+        Some("Content-Type")
+    } else if name.eq_ignore_ascii_case("content-range") {
+        Some("Content-Range")
+    } else if name.eq_ignore_ascii_case("accept-ranges") {
+        Some("Accept-Ranges")
+    } else if name.eq_ignore_ascii_case("etag") {
+        Some("ETag")
+    } else if name.eq_ignore_ascii_case("content-disposition") {
+        Some("Content-Disposition")
+    } else if name.eq_ignore_ascii_case("x-redeemednet-verified") {
+        Some("X-RedeemedNet-Verified")
+    } else if name.eq_ignore_ascii_case("cache-control") {
+        Some("Cache-Control")
+    } else if name.eq_ignore_ascii_case("x-content-type-options") {
+        Some("X-Content-Type-Options")
+    } else if name.eq_ignore_ascii_case("x-frame-options") {
+        Some("X-Frame-Options")
+    } else if name.eq_ignore_ascii_case("referrer-policy") {
+        Some("Referrer-Policy")
+    } else if name.eq_ignore_ascii_case("content-security-policy") {
+        Some("Content-Security-Policy")
+    } else if name.eq_ignore_ascii_case("permissions-policy") {
+        Some("Permissions-Policy")
+    } else if name.eq_ignore_ascii_case("allow") {
+        Some("Allow")
+    } else if name.eq_ignore_ascii_case("retry-after") {
+        Some("Retry-After")
+    } else {
+        None
+    }
+}
+
+fn allowed_stream_status_reason(status: u16) -> Option<&'static str> {
+    match status {
+        200 => Some("OK"),
+        206 => Some("Partial Content"),
+        304 => Some("Not Modified"),
+        400 => Some("Bad Request"),
+        404 => Some("Not Found"),
+        405 => Some("Method Not Allowed"),
+        416 => Some("Range Not Satisfiable"),
+        421 => Some("Misdirected Request"),
+        502 => Some("Bad Gateway"),
+        503 => Some("Service Unavailable"),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -459,6 +595,13 @@ impl EdgePop {
         }
     }
 
+    /// Validate and register a per-Host virtual routing rule fail-closed.
+    pub fn try_add_vhost(&self, spec: VhostSpec) -> Result<(), String> {
+        spec.validate()?;
+        self.add_vhost(spec);
+        Ok(())
+    }
+
     /// Attach a native **TLS 1.3 (`rustls`) HTTPS** listener (e.g. `:443`) to this
     /// Edge PoP, serving the full WAF + DDoS + Workers + Cache + Zero-Trust Tunnel
     /// pipeline with HTTP/1.1 Keep-Alive and automatic HSTS headers!
@@ -621,13 +764,17 @@ impl EdgePop {
                     .header("connection")
                     .is_some_and(|v| v.to_ascii_lowercase().contains("close"));
 
-            self.handle_single_request(stream, peer, &req, is_tls, tls_sni, keep_alive);
-            if !keep_alive {
+            let allow_keep_alive =
+                self.handle_single_request(stream, peer, &req, is_tls, tls_sni, keep_alive);
+            if !keep_alive || !allow_keep_alive {
                 break;
             }
         }
     }
 
+    /// Process a single parsed HTTP request. Returns `true` if the connection may
+    /// remain open for HTTP/1.1 keep-alive, or `false` if the response sent
+    /// `Connection: close` or aborted mid-stream and the socket must be closed.
     fn handle_single_request<S: Write>(
         &self,
         stream: &mut S,
@@ -636,7 +783,7 @@ impl EdgePop {
         is_tls: bool,
         tls_sni: Option<&str>,
         keep_alive: bool,
-    ) {
+    ) -> bool {
         let start = Instant::now();
         self.total_requests.fetch_add(1, Ordering::Relaxed);
         let is_internal_authed = self.verify_internal_auth(req);
@@ -668,12 +815,12 @@ impl EdgePop {
             } else {
                 self.write_http(stream, 503, &[("Content-Type", "application/json")], b"{\"status\":\"drained\"}", CacheStatus::Bypass, is_tls, keep_alive, expose_debug);
             }
-            return;
+            return keep_alive;
         }
 
         if !self.is_healthy() {
             self.write_http(stream, 503, &[("Content-Type", "application/json")], b"{\"error\":\"service_unavailable\"}", CacheStatus::Bypass, is_tls, keep_alive, expose_debug);
-            return;
+            return keep_alive;
         }
 
         // Reject proxy-unsafe HTTP methods (`TRACE`, `CONNECT`) outright.
@@ -689,7 +836,7 @@ impl EdgePop {
                 expose_debug,
             );
             self.record_latency(start.elapsed().as_micros() as u64);
-            return;
+            return false;
         }
 
         // 2) DNS-over-HTTPS (RFC 8484) — ONLY active when explicitly enabled AND a real DNS zone is loaded.
@@ -718,7 +865,7 @@ impl EdgePop {
                 }
             }
             self.record_latency(start.elapsed().as_micros() as u64);
-            return;
+            return keep_alive;
         }
 
         // 3) Multi-Layer DDoS & Bot Mitigation Shield (Host + Path-Class + PoW Bound)
@@ -757,7 +904,7 @@ impl EdgePop {
                     expose_debug,
                 );
                 self.record_latency(start.elapsed().as_micros() as u64);
-                return;
+                return keep_alive;
             }
             ShieldDecision::RateLimited { retry_after_secs, scope } => {
                 self.record_event(client_ip, "RATE_LIMIT", format!("scope={scope}"), &req.path);
@@ -776,7 +923,7 @@ impl EdgePop {
                     expose_debug,
                 );
                 self.record_latency(start.elapsed().as_micros() as u64);
-                return;
+                return keep_alive;
             }
             ShieldDecision::DropL4 { reason, ban_remaining_secs } => {
                 self.record_event(
@@ -787,7 +934,7 @@ impl EdgePop {
                 );
                 self.write_http(stream, 403, &[("Content-Type", "application/json")], b"{\"error\":\"forbidden\"}", CacheStatus::Bypass, is_tls, false, expose_debug);
                 self.record_latency(start.elapsed().as_micros() as u64);
-                return;
+                return false;
             }
         }
 
@@ -821,7 +968,28 @@ impl EdgePop {
                     expose_debug,
                 );
                 self.record_latency(start.elapsed().as_micros() as u64);
-                return;
+                return false;
+            }
+        }
+
+        // 3.3) Fail closed on invalid or ambiguous programmatic vhost configuration
+        //      (e.g. non-loopback `upstream_http_stream`, or combining `upstream_http_stream`
+        //      with `static_dir`, `redirect`, or `origin`) before any vhost dispatch.
+        if let Some(ref vh) = vhost {
+            if let Err(reason) = vh.validate() {
+                self.record_event(client_ip, "BAD_GATEWAY", reason, &req.raw_target);
+                self.write_http(
+                    stream,
+                    502,
+                    &[("Content-Type", "application/json")],
+                    b"{\"error\":\"bad_gateway\"}",
+                    CacheStatus::Bypass,
+                    is_tls,
+                    false,
+                    expose_debug,
+                );
+                self.record_latency(start.elapsed().as_micros() as u64);
+                return false;
             }
         }
 
@@ -879,7 +1047,7 @@ impl EdgePop {
                         lat_us
                     );
                 }
-                return;
+                return keep_alive;
             }
         }
 
@@ -928,7 +1096,7 @@ impl EdgePop {
                     expose_debug,
                 );
                 self.record_latency(start.elapsed().as_micros() as u64);
-                return;
+                return keep_alive;
             } else if verdict.total_score > 0 {
                 // Purple-team telemetry: surface sub-threshold and Monitor-mode WAF hits server-side
                 let rules: Vec<String> = verdict.matches.iter().map(|m| m.rule_id.clone()).collect();
@@ -968,7 +1136,7 @@ impl EdgePop {
                     }
                     self.write_http(stream, status, &hdr_refs, &body, CacheStatus::Bypass, is_tls, keep_alive, expose_debug);
                     self.record_latency(start.elapsed().as_micros() as u64);
-                    return;
+                    return keep_alive;
                 }
                 Ok(WorkerOutcome::PassThrough { rewritten_path, add_response_headers, .. }) => {
                     if let Some(p) = rewritten_path {
@@ -982,9 +1150,29 @@ impl EdgePop {
             }
         }
 
-        // 5.5) Direct Zero-RAM Streaming Static / Large-File Vhost on Edge PoP
-        //      (e.g. downloads.guerrillacite.com serving 1.42 GB installers + latest.json)
+        // 5.5) Direct Zero-RAM Streaming Static / Large-File OR Loopback HTTP Stream Vhost
         if let Some(ref vh) = vhost {
+            // Fail closed on ambiguous programmatic vhost configuration
+            if vh.static_dir.is_some() && vh.upstream_http_stream.is_some() {
+                self.record_event(
+                    client_ip,
+                    "BAD_GATEWAY",
+                    "ambiguous vhost config: static_dir and upstream_http_stream both set".into(),
+                    &req.raw_target,
+                );
+                self.write_http(
+                    stream,
+                    502,
+                    &[("Content-Type", "application/json")],
+                    b"{\"error\":\"bad_gateway\"}",
+                    CacheStatus::Bypass,
+                    is_tls,
+                    false,
+                    expose_debug,
+                );
+                self.record_latency(start.elapsed().as_micros() as u64);
+                return false;
+            }
             if let Some(ref static_dir) = vh.static_dir {
                 let status = stream_static_file_http(
                     stream,
@@ -1015,7 +1203,35 @@ impl EdgePop {
                         lat_us
                     );
                 }
-                return;
+                return keep_alive;
+            }
+            if let Some(ref upstream_url) = vh.upstream_http_stream {
+                let status = self.stream_upstream_http(
+                    stream,
+                    client_ip,
+                    vh,
+                    upstream_url,
+                    req,
+                    &effective_target,
+                    is_tls,
+                );
+                let lat_us = start.elapsed().as_micros() as u64;
+                self.record_latency(lat_us);
+                if self.access_logging.load(Ordering::Relaxed) {
+                    println!(
+                        "[ACCESS] pop={} proto={} via={} ip={} host={} method={} path={} status={} mode=upstream-stream lat={}us",
+                        self.pop_id,
+                        if is_tls { "HTTPS" } else { "HTTP" },
+                        ingress_via,
+                        client_ip,
+                        req.host().unwrap_or("-"),
+                        req.method,
+                        req.raw_target,
+                        status,
+                        lat_us
+                    );
+                }
+                return false;
             }
         }
 
@@ -1163,6 +1379,674 @@ impl EdgePop {
                 lat_us
             );
         }
+        keep_alive
+    }
+
+    /// Zero-RAM 64 KiB streaming reverse-proxy handler for loopback-only
+    /// `upstream_http_stream` vhosts.
+    ///
+    /// Security invariants:
+    /// - Re-validates loopback-only URL (`127.0.0.1:<port>` or `[::1]:<port>`) before connect.
+    /// - Permits ONLY `GET` and `HEAD` (returns `405` + `Allow: GET, HEAD` otherwise).
+    /// - Sends canonical `HTTP/1.1` request forwarding ONLY validated target, matched `Host`,
+    ///   optional `Range`, and optional `If-None-Match` (`Connection: close`).
+    /// - Bounds upstream response headers strictly to `<= 8 KiB` under a `10s` wall-clock
+    ///   deadline, rejecting chunked/missing-`Content-Length` (non-`304`/`HEAD`) and
+    ///   non-allowlisted status codes fail-closed with `502`.
+    /// - Allowlists ONLY safe response headers, strips `Server`/`X-Aegis-*`/hop-by-hop headers,
+    ///   adds HSTS on TLS, enforces `Connection: close`, and streams exact `Content-Length`
+    ///   bytes using a fixed 64 KiB buffer (`30s` per-chunk stall timeout).
+    #[allow(clippy::too_many_arguments)]
+    fn stream_upstream_http<S: Write>(
+        &self,
+        stream: &mut S,
+        client_ip: IpAddr,
+        vh: &VhostSpec,
+        upstream_url: &str,
+        req: &HttpRequest,
+        effective_target: &str,
+        is_tls: bool,
+    ) -> u16 {
+        let write_err = |stream: &mut S, status: u16, extra: &[(&str, &str)], body: &[u8]| -> u16 {
+            self.write_http(
+                stream,
+                status,
+                extra,
+                body,
+                CacheStatus::Bypass,
+                is_tls,
+                false,
+                false,
+            );
+            status
+        };
+
+        // 1) Method allowlist: ONLY GET and HEAD
+        if req.method != "GET" && req.method != "HEAD" {
+            return write_err(
+                stream,
+                405,
+                &[
+                    ("Allow", "GET, HEAD"),
+                    ("Content-Type", "application/json"),
+                ],
+                b"{\"error\":\"method_not_allowed\"}",
+            );
+        }
+
+        // Reject body-bearing GET/HEAD requests fail-closed
+        if !req.body.is_empty() {
+            return write_err(
+                stream,
+                400,
+                &[("Content-Type", "application/json")],
+                b"{\"error\":\"bad_request\"}",
+            );
+        }
+
+        // 2) Defense-in-depth loopback SSRF check right before dialing
+        let upstream_addr = match parse_loopback_http_stream_url(upstream_url) {
+            Ok(addr) => addr,
+            Err(reason) => {
+                self.record_event(client_ip, "BAD_GATEWAY", reason, &req.raw_target);
+                return write_err(
+                    stream,
+                    502,
+                    &[("Content-Type", "application/json")],
+                    b"{\"error\":\"bad_gateway\"}",
+                );
+            }
+        };
+
+        // 3) Validate canonical target (reject fragment `#`, control chars, whitespace)
+        if !effective_target.starts_with('/')
+            || effective_target.len() > UPSTREAM_STREAM_MAX_TARGET_LEN
+            || effective_target.contains('#')
+            || effective_target
+                .bytes()
+                .any(|b| !(0x21..=0x7E).contains(&b))
+        {
+            return write_err(
+                stream,
+                400,
+                &[("Content-Type", "application/json")],
+                b"{\"error\":\"bad_request\"}",
+            );
+        }
+
+        // Strict inbound header & Host validation:
+        // - Require exactly 1 syntactically valid `Host` header (reject duplicate,
+        //   trailing-dot, userinfo, or malformed `:port`).
+        // - Reject smuggling/hop-by-hop framing headers (`Transfer-Encoding`, `TE`,
+        //   `Trailer`, `Expect`, `Upgrade`) even on zero-body GET/HEAD.
+        // - Allow at most 1 printable-ASCII `Range` and `If-None-Match`.
+        let mut host_raw: Option<&str> = None;
+        let mut range_val: Option<&str> = None;
+        let mut inm_val: Option<&str> = None;
+        for (k, v) in &req.headers {
+            if k.eq_ignore_ascii_case("host") {
+                if host_raw.is_some() {
+                    return write_err(
+                        stream,
+                        400,
+                        &[("Content-Type", "application/json")],
+                        b"{\"error\":\"bad_request\"}",
+                    );
+                }
+                host_raw = Some(v.as_str());
+            } else if k.eq_ignore_ascii_case("transfer-encoding")
+                || k.eq_ignore_ascii_case("te")
+                || k.eq_ignore_ascii_case("trailer")
+                || k.eq_ignore_ascii_case("expect")
+                || k.eq_ignore_ascii_case("upgrade")
+            {
+                return write_err(
+                    stream,
+                    400,
+                    &[("Content-Type", "application/json")],
+                    b"{\"error\":\"bad_request\"}",
+                );
+            } else if k.eq_ignore_ascii_case("range") {
+                if range_val.is_some()
+                    || v.is_empty()
+                    || v.len() > 128
+                    || !is_printable_ascii_header_val(v)
+                {
+                    return write_err(
+                        stream,
+                        400,
+                        &[("Content-Type", "application/json")],
+                        b"{\"error\":\"bad_request\"}",
+                    );
+                }
+                range_val = Some(v.as_str());
+            } else if k.eq_ignore_ascii_case("if-none-match") {
+                if inm_val.is_some()
+                    || v.is_empty()
+                    || v.len() > 256
+                    || !is_printable_ascii_header_val(v)
+                {
+                    return write_err(
+                        stream,
+                        400,
+                        &[("Content-Type", "application/json")],
+                        b"{\"error\":\"bad_request\"}",
+                    );
+                }
+                inm_val = Some(v.as_str());
+            }
+        }
+
+        let Some(raw_host) = host_raw else {
+            return write_err(
+                stream,
+                400,
+                &[("Content-Type", "application/json")],
+                b"{\"error\":\"bad_request\"}",
+            );
+        };
+        let Some(fwd_host) = parse_strict_inbound_host(raw_host) else {
+            return write_err(
+                stream,
+                400,
+                &[("Content-Type", "application/json")],
+                b"{\"error\":\"bad_request\"}",
+            );
+        };
+        let host_matches_vhost = fwd_host == normalize_host_header(&vh.host)
+            || vh
+                .aliases
+                .iter()
+                .any(|al| fwd_host == normalize_host_header(al));
+        if !host_matches_vhost {
+            return write_err(
+                stream,
+                400,
+                &[("Content-Type", "application/json")],
+                b"{\"error\":\"bad_request\"}",
+            );
+        }
+
+        // 4) Connect to loopback upstream with 5s connect timeout
+        let mut upstream =
+            match TcpStream::connect_timeout(&upstream_addr, UPSTREAM_STREAM_CONNECT_TIMEOUT) {
+                Ok(s) => s,
+                Err(_) => {
+                    self.record_event(
+                        client_ip,
+                        "BAD_GATEWAY",
+                        "upstream_http_stream connect failed".into(),
+                        &req.raw_target,
+                    );
+                    return write_err(
+                        stream,
+                        502,
+                        &[("Content-Type", "application/json")],
+                        b"{\"error\":\"bad_gateway\"}",
+                    );
+                }
+            };
+        let _ = upstream.set_nodelay(true);
+        let _ = upstream.set_write_timeout(Some(UPSTREAM_STREAM_CONNECT_TIMEOUT));
+
+        // 5) Write canonical HTTP/1.1 request (Connection: close)
+        let mut wire_req = format!(
+            "{} {} HTTP/1.1\r\nHost: {}\r\n",
+            req.method, effective_target, fwd_host
+        );
+        if let Some(rv) = range_val {
+            wire_req.push_str(&format!("Range: {rv}\r\n"));
+        }
+        if let Some(iv) = inm_val {
+            wire_req.push_str(&format!("If-None-Match: {iv}\r\n"));
+        }
+        wire_req.push_str("Connection: close\r\n\r\n");
+
+        if upstream.write_all(wire_req.as_bytes()).is_err() || upstream.flush().is_err() {
+            self.record_event(
+                client_ip,
+                "BAD_GATEWAY",
+                "upstream_http_stream request write failed".into(),
+                &req.raw_target,
+            );
+            return write_err(
+                stream,
+                502,
+                &[("Content-Type", "application/json")],
+                b"{\"error\":\"bad_gateway\"}",
+            );
+        }
+
+        // 6) Read upstream response headers strictly bounded (<= 8 KiB) under 10s wall-clock deadline
+        let header_deadline = Instant::now() + UPSTREAM_STREAM_HEADER_DEADLINE;
+        let mut raw = Vec::with_capacity(2048);
+        let mut tmp = [0u8; 4096];
+        let hend = loop {
+            let Some(rem_time) = header_deadline.checked_duration_since(Instant::now()) else {
+                self.record_event(
+                    client_ip,
+                    "BAD_GATEWAY",
+                    "upstream_http_stream header deadline exceeded".into(),
+                    &req.raw_target,
+                );
+                return write_err(
+                    stream,
+                    502,
+                    &[("Content-Type", "application/json")],
+                    b"{\"error\":\"bad_gateway\"}",
+                );
+            };
+            let _ = upstream.set_read_timeout(Some(rem_time.max(Duration::from_millis(1))));
+            let cap_left = (UPSTREAM_STREAM_MAX_HEADER_BYTES + 1).saturating_sub(raw.len());
+            if cap_left == 0 {
+                self.record_event(
+                    client_ip,
+                    "BAD_GATEWAY",
+                    "upstream_http_stream headers exceeded 8 KiB limit".into(),
+                    &req.raw_target,
+                );
+                return write_err(
+                    stream,
+                    502,
+                    &[("Content-Type", "application/json")],
+                    b"{\"error\":\"bad_gateway\"}",
+                );
+            }
+            let read_len = cap_left.min(tmp.len());
+            match upstream.read(&mut tmp[..read_len]) {
+                Ok(0) => {
+                    self.record_event(
+                        client_ip,
+                        "BAD_GATEWAY",
+                        "upstream_http_stream premature EOF during headers".into(),
+                        &req.raw_target,
+                    );
+                    return write_err(
+                        stream,
+                        502,
+                        &[("Content-Type", "application/json")],
+                        b"{\"error\":\"bad_gateway\"}",
+                    );
+                }
+                Ok(n) => {
+                    raw.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = find_header_end(&raw) {
+                        if pos > UPSTREAM_STREAM_MAX_HEADER_BYTES {
+                            self.record_event(
+                                client_ip,
+                                "BAD_GATEWAY",
+                                "upstream_http_stream headers exceeded 8 KiB limit".into(),
+                                &req.raw_target,
+                            );
+                            return write_err(
+                                stream,
+                                502,
+                                &[("Content-Type", "application/json")],
+                                b"{\"error\":\"bad_gateway\"}",
+                            );
+                        }
+                        break pos;
+                    }
+                    if raw.len() > UPSTREAM_STREAM_MAX_HEADER_BYTES {
+                        self.record_event(
+                            client_ip,
+                            "BAD_GATEWAY",
+                            "upstream_http_stream headers exceeded 8 KiB limit".into(),
+                            &req.raw_target,
+                        );
+                        return write_err(
+                            stream,
+                            502,
+                            &[("Content-Type", "application/json")],
+                            b"{\"error\":\"bad_gateway\"}",
+                        );
+                    }
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    self.record_event(
+                        client_ip,
+                        "BAD_GATEWAY",
+                        "upstream_http_stream header read failed".into(),
+                        &req.raw_target,
+                    );
+                    return write_err(
+                        stream,
+                        502,
+                        &[("Content-Type", "application/json")],
+                        b"{\"error\":\"bad_gateway\"}",
+                    );
+                }
+            }
+        };
+
+        // 7) Strictly parse status line & allowlisted headers
+        let Ok(head_str) = std::str::from_utf8(&raw[..hend - 4]) else {
+            return write_err(
+                stream,
+                502,
+                &[("Content-Type", "application/json")],
+                b"{\"error\":\"bad_gateway\"}",
+            );
+        };
+        let mut lines = head_str.split("\r\n");
+        let Some(status_line) = lines.next() else {
+            return write_err(
+                stream,
+                502,
+                &[("Content-Type", "application/json")],
+                b"{\"error\":\"bad_gateway\"}",
+            );
+        };
+        if status_line.bytes().any(|b| !(0x20..=0x7E).contains(&b)) {
+            return write_err(
+                stream,
+                502,
+                &[("Content-Type", "application/json")],
+                b"{\"error\":\"bad_gateway\"}",
+            );
+        }
+        let after_ver = status_line
+            .strip_prefix("HTTP/1.1 ")
+            .or_else(|| status_line.strip_prefix("HTTP/1.0 "));
+        let Some(after_ver) = after_ver else {
+            return write_err(
+                stream,
+                502,
+                &[("Content-Type", "application/json")],
+                b"{\"error\":\"bad_gateway\"}",
+            );
+        };
+        if after_ver.len() < 3
+            || !after_ver.as_bytes()[..3]
+                .iter()
+                .all(|b| b.is_ascii_digit())
+            || (after_ver.len() > 3 && after_ver.as_bytes()[3] != b' ')
+        {
+            return write_err(
+                stream,
+                502,
+                &[("Content-Type", "application/json")],
+                b"{\"error\":\"bad_gateway\"}",
+            );
+        }
+        let status: u16 = match after_ver[..3].parse() {
+            Ok(s) => s,
+            Err(_) => {
+                return write_err(
+                    stream,
+                    502,
+                    &[("Content-Type", "application/json")],
+                    b"{\"error\":\"bad_gateway\"}",
+                );
+            }
+        };
+        let Some(reason) = allowed_stream_status_reason(status) else {
+            self.record_event(
+                client_ip,
+                "BAD_GATEWAY",
+                format!("upstream_http_stream disallowed status {status}"),
+                &req.raw_target,
+            );
+            return write_err(
+                stream,
+                502,
+                &[("Content-Type", "application/json")],
+                b"{\"error\":\"bad_gateway\"}",
+            );
+        };
+
+        let mut content_length: Option<u64> = None;
+        let mut out_headers: Vec<(&'static str, String)> = Vec::with_capacity(16);
+        let mut hdr_count = 0usize;
+
+        for line in lines {
+            hdr_count += 1;
+            if hdr_count > UPSTREAM_STREAM_MAX_HEADER_COUNT
+                || line.is_empty()
+                || line.starts_with(' ')
+                || line.starts_with('\t')
+                || line.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+            {
+                return write_err(
+                    stream,
+                    502,
+                    &[("Content-Type", "application/json")],
+                    b"{\"error\":\"bad_gateway\"}",
+                );
+            }
+            let Some((raw_name, raw_val)) = line.split_once(':') else {
+                return write_err(
+                    stream,
+                    502,
+                    &[("Content-Type", "application/json")],
+                    b"{\"error\":\"bad_gateway\"}",
+                );
+            };
+            if !is_valid_http_header_name(raw_name) {
+                return write_err(
+                    stream,
+                    502,
+                    &[("Content-Type", "application/json")],
+                    b"{\"error\":\"bad_gateway\"}",
+                );
+            }
+            let val = raw_val.trim_matches(|c| c == ' ' || c == '\t');
+            if !is_printable_ascii_header_val(val) {
+                return write_err(
+                    stream,
+                    502,
+                    &[("Content-Type", "application/json")],
+                    b"{\"error\":\"bad_gateway\"}",
+                );
+            }
+
+            // Fail closed on any Transfer-Encoding (chunked or otherwise)
+            if raw_name.eq_ignore_ascii_case("transfer-encoding") {
+                self.record_event(
+                    client_ip,
+                    "BAD_GATEWAY",
+                    "upstream_http_stream rejected Transfer-Encoding".into(),
+                    &req.raw_target,
+                );
+                return write_err(
+                    stream,
+                    502,
+                    &[("Content-Type", "application/json")],
+                    b"{\"error\":\"bad_gateway\"}",
+                );
+            }
+
+            if raw_name.eq_ignore_ascii_case("content-length") {
+                if content_length.is_some()
+                    || val.is_empty()
+                    || (val.len() > 1 && val.starts_with('0'))
+                    || !val.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return write_err(
+                        stream,
+                        502,
+                        &[("Content-Type", "application/json")],
+                        b"{\"error\":\"bad_gateway\"}",
+                    );
+                }
+                let Ok(cl) = val.parse::<u64>() else {
+                    return write_err(
+                        stream,
+                        502,
+                        &[("Content-Type", "application/json")],
+                        b"{\"error\":\"bad_gateway\"}",
+                    );
+                };
+                content_length = Some(cl);
+                continue;
+            }
+
+            if let Some(canon) = canonical_allowed_stream_header(raw_name) {
+                if out_headers.iter().any(|(k, _)| *k == canon) {
+                    return write_err(
+                        stream,
+                        502,
+                        &[("Content-Type", "application/json")],
+                        b"{\"error\":\"bad_gateway\"}",
+                    );
+                }
+                out_headers.push((canon, val.to_string()));
+            }
+        }
+
+        // Merge any allowlisted static vhost headers not already present from upstream
+        for (hk, hv) in &vh.headers {
+            if let Some(canon) = canonical_allowed_stream_header(hk) {
+                if is_printable_ascii_header_val(hv)
+                    && !out_headers.iter().any(|(k, _)| *k == canon)
+                {
+                    out_headers.push((canon, hv.clone()));
+                }
+            }
+        }
+
+        // Require Content-Range on 206 Partial Content and 416 Range Not Satisfiable
+        if matches!(status, 206 | 416)
+            && !out_headers.iter().any(|(k, _)| *k == "Content-Range")
+        {
+            self.record_event(
+                client_ip,
+                "BAD_GATEWAY",
+                format!("upstream_http_stream status {status} missing Content-Range"),
+                &req.raw_target,
+            );
+            return write_err(
+                stream,
+                502,
+                &[("Content-Type", "application/json")],
+                b"{\"error\":\"bad_gateway\"}",
+            );
+        }
+
+        let initial_body = &raw[hend..];
+        let is_bodyless = req.method == "HEAD" || status == 304;
+        let stream_body_len: u64 = if is_bodyless {
+            if !initial_body.is_empty() {
+                self.record_event(
+                    client_ip,
+                    "BAD_GATEWAY",
+                    "upstream_http_stream sent unexpected body on HEAD/304".into(),
+                    &req.raw_target,
+                );
+                return write_err(
+                    stream,
+                    502,
+                    &[("Content-Type", "application/json")],
+                    b"{\"error\":\"bad_gateway\"}",
+                );
+            }
+            0
+        } else {
+            let Some(cl) = content_length else {
+                self.record_event(
+                    client_ip,
+                    "BAD_GATEWAY",
+                    "upstream_http_stream missing Content-Length".into(),
+                    &req.raw_target,
+                );
+                return write_err(
+                    stream,
+                    502,
+                    &[("Content-Type", "application/json")],
+                    b"{\"error\":\"bad_gateway\"}",
+                );
+            };
+            if (initial_body.len() as u64) > cl {
+                self.record_event(
+                    client_ip,
+                    "BAD_GATEWAY",
+                    "upstream_http_stream body exceeded Content-Length".into(),
+                    &req.raw_target,
+                );
+                return write_err(
+                    stream,
+                    502,
+                    &[("Content-Type", "application/json")],
+                    b"{\"error\":\"bad_gateway\"}",
+                );
+            }
+            cl
+        };
+
+        // 8) Emit sanitized HTTP/1.1 response headers (never Server / X-Aegis-* / hop-by-hop)
+        let mut resp_head = format!("HTTP/1.1 {status} {reason}\r\n");
+        if status != 304 {
+            if let Some(cl) = content_length {
+                resp_head.push_str(&format!("Content-Length: {cl}\r\n"));
+            }
+        }
+        if is_tls {
+            resp_head.push_str(
+                "Strict-Transport-Security: max-age=31536000; includeSubDomains; preload\r\n",
+            );
+        }
+        resp_head.push_str("Connection: close\r\n");
+        for (k, v) in &out_headers {
+            resp_head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        resp_head.push_str("\r\n");
+
+        if stream.write_all(resp_head.as_bytes()).is_err() {
+            return status;
+        }
+
+        if stream_body_len == 0 {
+            let _ = stream.flush();
+            return status;
+        }
+
+        // 9) Stream exact Content-Length bytes directly via fixed 64 KiB buffer (30s stall timeout)
+        let _ = upstream.set_read_timeout(Some(UPSTREAM_STREAM_CHUNK_TIMEOUT));
+        let mut remaining = stream_body_len;
+        if !initial_body.is_empty() {
+            if stream.write_all(initial_body).is_err() {
+                return status;
+            }
+            remaining -= initial_body.len() as u64;
+        }
+
+        let mut chunk = vec![0u8; UPSTREAM_STREAM_BUF_SIZE];
+        while remaining > 0 {
+            let to_read = (remaining as usize).min(chunk.len());
+            match upstream.read(&mut chunk[..to_read]) {
+                Ok(0) => {
+                    // Truncated upstream EOF: return immediately so handle_stream closes client socket
+                    self.record_event(
+                        client_ip,
+                        "BAD_GATEWAY",
+                        format!("upstream_http_stream truncated EOF ({remaining} bytes remaining)"),
+                        &req.raw_target,
+                    );
+                    let _ = stream.flush();
+                    return status;
+                }
+                Ok(n) => {
+                    if stream.write_all(&chunk[..n]).is_err() {
+                        return status;
+                    }
+                    remaining -= n as u64;
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    self.record_event(
+                        client_ip,
+                        "BAD_GATEWAY",
+                        "upstream_http_stream chunk read timeout/error".into(),
+                        &req.raw_target,
+                    );
+                    let _ = stream.flush();
+                    return status;
+                }
+            }
+        }
+        let _ = stream.flush();
+        status
     }
 
     fn fetch_from_hidden_origin(

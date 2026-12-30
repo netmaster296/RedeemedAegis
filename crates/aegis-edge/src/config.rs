@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use aegis_asm::secure_zero;
@@ -158,6 +158,50 @@ pub struct SniCertSpec {
     pub key_pem: String,
 }
 
+/// Strictly parse and validate a loopback-only HTTP streaming upstream URL
+/// (`http://127.0.0.1:<port>` or `http://[::1]:<port>`).
+///
+/// SSRF Guard: rejects non-loopback hosts, DNS hostnames, `https://`, userinfo
+/// (`@`), paths (`/`), queries (`?`), fragments (`#`), percent-encoding,
+/// control/whitespace characters, leading-zero/`+` ports, and port `0`.
+pub fn parse_loopback_http_stream_url(raw: &str) -> Result<SocketAddr, String> {
+    if raw.is_empty() || raw.bytes().any(|b| !(0x21..=0x7E).contains(&b)) {
+        return Err("upstream_http_stream contains empty, whitespace, control, or non-ASCII bytes".into());
+    }
+    let rest = raw
+        .strip_prefix("http://")
+        .ok_or_else(|| "upstream_http_stream must start with lowercase 'http://'".to_string())?;
+    if rest.contains(['/', '?', '#', '@', '\\', '%']) {
+        return Err(
+            "upstream_http_stream must not contain path, query, fragment, userinfo, or escapes"
+                .into(),
+        );
+    }
+    let (ip, port_str) = if let Some(p) = rest.strip_prefix("127.0.0.1:") {
+        (IpAddr::V4(Ipv4Addr::LOCALHOST), p)
+    } else if let Some(p) = rest.strip_prefix("[::1]:") {
+        (IpAddr::V6(Ipv6Addr::LOCALHOST), p)
+    } else {
+        return Err(
+            "upstream_http_stream must target loopback 'http://127.0.0.1:<port>' or 'http://[::1]:<port>'"
+                .into(),
+        );
+    };
+    if port_str.is_empty()
+        || port_str.starts_with('0')
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err("upstream_http_stream port must be a canonical integer in 1..=65535".into());
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| "upstream_http_stream port out of range 1..=65535".to_string())?;
+    if port == 0 {
+        return Err("upstream_http_stream port must be in 1..=65535".into());
+    }
+    Ok(SocketAddr::new(ip, port))
+}
+
 /// Per-Host virtual routing rule on `aegis-pop`.
 #[derive(Clone, Debug)]
 pub struct VhostSpec {
@@ -167,7 +211,9 @@ pub struct VhostSpec {
     pub origin: Option<String>,
     /// Direct zero-RAM streaming static/downloads directory on `aegis-pop`.
     pub static_dir: Option<String>,
-    /// Permanent HTTP redirect target base (e.g. `https://guerrillacite.com`).
+    /// Direct zero-RAM 64 KiB streaming loopback HTTP upstream (`http://127.0.0.1:<port>` or `http://[::1]:<port>`).
+    pub upstream_http_stream: Option<String>,
+    /// Permanent HTTP redirect target base (e.g. `https://example.com`).
     pub redirect: Option<String>,
     pub redirect_status: u16,
     pub preserve_path: bool,
@@ -184,6 +230,7 @@ impl VhostSpec {
             aliases: Vec::new(),
             origin: None,
             static_dir: None,
+            upstream_http_stream: None,
             redirect: None,
             redirect_status: 301,
             preserve_path: true,
@@ -192,6 +239,33 @@ impl VhostSpec {
             download_attachments: true,
             headers: Vec::new(),
         }
+    }
+
+    /// Validate security invariants on this vhost rule (SSRF guard + conflict check).
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(ref upstream) = self.upstream_http_stream {
+            parse_loopback_http_stream_url(upstream)
+                .map_err(|e| format!("vhost '{}': {e}", self.host))?;
+            if self.static_dir.is_some() {
+                return Err(format!(
+                    "vhost '{}': static_dir and upstream_http_stream cannot both be set",
+                    self.host
+                ));
+            }
+            if self.redirect.is_some() {
+                return Err(format!(
+                    "vhost '{}': redirect and upstream_http_stream cannot both be set",
+                    self.host
+                ));
+            }
+            if self.origin.is_some() {
+                return Err(format!(
+                    "vhost '{}': origin and upstream_http_stream cannot both be set",
+                    self.host
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -301,6 +375,7 @@ impl PopConfig {
                         "aliases" => vh.aliases.extend(parse_csv_list(&val)),
                         "origin" => vh.origin = Some(val),
                         "static_dir" => vh.static_dir = Some(val),
+                        "upstream_http_stream" => vh.upstream_http_stream = Some(val),
                         "redirect" => vh.redirect = Some(val),
                         "redirect_status" => vh.redirect_status = val.parse().unwrap_or(301),
                         "preserve_path" => vh.preserve_path = val == "true",
@@ -411,7 +486,16 @@ impl PopConfig {
                 _ => {}
             }
         }
+        cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Validate all configured vhosts and security constraints fail-closed.
+    pub fn validate(&self) -> Result<(), String> {
+        for vh in &self.vhosts {
+            vh.validate()?;
+        }
+        Ok(())
     }
 
     pub fn from_file(path: &Path) -> Result<Self, String> {
