@@ -15,7 +15,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -35,9 +36,36 @@ use aegis_workers::{
 };
 use rustls::{ServerConnection, StreamOwned};
 
+use crate::config::VhostSpec;
+use crate::origin_proxy::{normalize_host_header, stream_static_file_http};
 use crate::tls::TlsManager;
 
 const MAX_KEEPALIVE_REQS: usize = 256;
+const MAX_CONCURRENT_CONNS: usize = 1024;
+
+struct ActiveConnGuard(Arc<AtomicUsize>);
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_conn_slot(counter: &Arc<AtomicUsize>) -> Option<ActiveConnGuard> {
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+        if cur >= MAX_CONCURRENT_CONNS {
+            return None;
+        }
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return Some(ActiveConnGuard(Arc::clone(counter))),
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+fn is_safe_header_token(s: &str) -> bool {
+    !s.is_empty() && !s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+}
 
 #[derive(Clone, Debug)]
 pub struct SecurityEvent {
@@ -89,6 +117,11 @@ pub struct EdgePop {
     pub healthy: Arc<AtomicBool>,
     pub trust_client_ip_headers: Arc<AtomicBool>,
     pub access_logging: Arc<AtomicBool>,
+    pub worker_enabled: Arc<AtomicBool>,
+    pub reject_unknown_hosts: Arc<AtomicBool>,
+    pub origin_timeout_secs: Arc<AtomicU64>,
+    pub vhosts: Arc<RwLock<HashMap<String, VhostSpec>>>,
+    active_conns: Arc<AtomicUsize>,
     pub ddos: Arc<DdosShield>,
     pub waf: Arc<WafEngine>,
     pub kv: Arc<EdgeKvStore>,
@@ -206,6 +239,11 @@ impl EdgePop {
             healthy: Arc::new(AtomicBool::new(true)),
             trust_client_ip_headers: Arc::new(AtomicBool::new(trust_client_ip_headers)),
             access_logging: Arc::new(AtomicBool::new(false)),
+            worker_enabled: Arc::new(AtomicBool::new(true)),
+            reject_unknown_hosts: Arc::new(AtomicBool::new(false)),
+            origin_timeout_secs: Arc::new(AtomicU64::new(15)),
+            vhosts: Arc::new(RwLock::new(HashMap::new())),
+            active_conns: Arc::new(AtomicUsize::new(0)),
             ddos: Arc::new(DdosShield::new(shield_cfg)),
             waf,
             kv,
@@ -270,14 +308,19 @@ impl EdgePop {
             let t = thread::spawn(move || {
                 while !p.shutdown.load(Ordering::Relaxed) {
                     match http_listener.accept() {
-                        Ok((stream, peer)) => {
+                        Ok((mut stream, peer)) => {
                             if p.shutdown.load(Ordering::Relaxed) {
                                 break;
                             }
+                            let Some(slot) = try_acquire_conn_slot(&p.active_conns) else {
+                                let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                                continue;
+                            };
                             let _ = stream.set_nonblocking(false);
                             let _ = stream.set_nodelay(true);
                             let pop_c = Arc::clone(&p);
                             thread::spawn(move || {
+                                let _guard = slot;
                                 pop_c.handle_tcp_connection(stream, peer);
                             });
                         }
@@ -312,6 +355,37 @@ impl EdgePop {
         self.access_logging.store(enabled, Ordering::Relaxed);
     }
 
+    /// Enable or disable the built-in edge worker isolate (disable for pure production proxies).
+    pub fn set_worker_enabled(&self, enabled: bool) {
+        self.worker_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Configure the per-request hidden-origin tunnel timeout in seconds.
+    pub fn set_origin_timeout_secs(&self, secs: u64) {
+        self.origin_timeout_secs
+            .store(secs.max(1), Ordering::Relaxed);
+    }
+
+    /// Enable or disable rejecting unrecognized `Host` headers with `421 Misdirected Request`.
+    pub fn set_reject_unknown_hosts(&self, reject: bool) {
+        self.reject_unknown_hosts.store(reject, Ordering::Relaxed);
+    }
+
+    /// Register a per-Host virtual routing rule (plus all configured aliases).
+    pub fn add_vhost(&self, spec: VhostSpec) {
+        let mut map = self.vhosts.write().unwrap();
+        let primary = normalize_host_header(&spec.host);
+        if !primary.is_empty() {
+            map.insert(primary, spec.clone());
+        }
+        for alias in &spec.aliases {
+            let norm = normalize_host_header(alias);
+            if !norm.is_empty() {
+                map.insert(norm, spec.clone());
+            }
+        }
+    }
+
     /// Attach a native **TLS 1.3 (`rustls`) HTTPS** listener (e.g. `:443`) to this
     /// Edge PoP, serving the full WAF + DDoS + Workers + Cache + Zero-Trust Tunnel
     /// pipeline with HTTP/1.1 Keep-Alive and automatic HSTS headers!
@@ -332,14 +406,26 @@ impl EdgePop {
                         if p.shutdown.load(Ordering::Relaxed) {
                             break;
                         }
+                        let Some(slot) = try_acquire_conn_slot(&p.active_conns) else {
+                            drop(stream);
+                            continue;
+                        };
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_nodelay(true);
+                        // Tight 5s handshake timeout stops TLS slowloris before widening for HTTP/streaming
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
                         let pop_c = Arc::clone(&p);
                         let tls_cfg = tls.current_config();
                         thread::spawn(move || {
-                            if let Ok(conn) = ServerConnection::new(tls_cfg) {
+                            let _guard = slot;
+                            if let Ok(mut conn) = ServerConnection::new(tls_cfg) {
+                                let mut stream = stream;
+                                if conn.complete_io(&mut stream).is_err() {
+                                    return;
+                                }
+                                let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+                                let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
                                 let mut tls_stream = StreamOwned::new(conn, stream);
                                 pop_c.handle_stream(&mut tls_stream, peer, true);
                             }
@@ -390,8 +476,8 @@ impl EdgePop {
     }
 
     fn handle_tcp_connection(&self, mut stream: TcpStream, peer: SocketAddr) {
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
         self.handle_stream(&mut stream, peer, false);
     }
 
@@ -590,43 +676,137 @@ impl EdgePop {
             }
         }
 
-        // 4) AVX2-Accelerated WAF Inspection
-        let verdict = self.waf.inspect(req, client_ip);
-        if verdict.action == WafAction::Block {
-            self.ddos.record_waf_strike(client_ip);
-            let rules: Vec<String> = verdict.matches.iter().map(|m| m.rule_id.clone()).collect();
-            let rules_csv = rules.join(",");
-            self.record_event(
-                client_ip,
-                "WAF_BLOCK",
-                format!("score={} rules=[{}]", verdict.total_score, rules_csv),
-                &req.raw_target,
-            );
-            let body = format!(
-                "{{\"error\":\"blocked_by_aegis_waf\",\"pop\":\"{}\",\"score\":{},\"rules\":\"{}\"}}",
-                self.pop_id, verdict.total_score, rules_csv
-            );
+        let vhost = req.host().and_then(|h| {
+            let norm = normalize_host_header(h);
+            self.vhosts.read().unwrap().get(&norm).cloned()
+        });
+
+        // 3.25) Reject unknown Host headers in multi-vhost production mode
+        //       (prevents raw-IP scanners & random Host headers from polluting EdgeCache or reaching origin)
+        if vhost.is_none() && self.reject_unknown_hosts.load(Ordering::Relaxed) {
             self.write_http(
                 stream,
-                403,
-                &[
-                    ("Content-Type", "application/json"),
-                    ("X-Aegis-WAF", "BLOCKED"),
-                    ("X-Aegis-WAF-Rules", &rules_csv),
-                ],
-                body.as_bytes(),
+                421,
+                &[("Content-Type", "application/json")],
+                b"{\"error\":\"unknown_host\"}",
                 CacheStatus::Bypass,
                 is_tls,
-                keep_alive,
+                false,
             );
             self.record_latency(start.elapsed().as_micros() as u64);
             return;
         }
 
+        // 3.5) Per-Host Permanent Redirect (e.g. 1-R typo domains -> canonical domain)
+        if let Some(ref vh) = vhost {
+            if let Some(ref redir_base) = vh.redirect {
+                let clean_base = redir_base.trim_end_matches('/');
+                let mut clean_target: String = if vh.preserve_path && req.raw_target.starts_with('/') {
+                    req.raw_target
+                        .chars()
+                        .filter(|&c| (c as u32) >= 0x20 && c != '\x7f' && c != '\\')
+                        .collect()
+                } else {
+                    "/".to_string()
+                };
+                while clean_target.starts_with("//") {
+                    clean_target.remove(0);
+                }
+                if clean_target.is_empty() {
+                    clean_target.push('/');
+                }
+                let location = format!("{clean_base}{clean_target}");
+                let mut hdrs: Vec<(String, String)> = vec![
+                    ("Location".into(), location),
+                    ("Cache-Control".into(), "public, max-age=3600".into()),
+                ];
+                for (k, v) in &vh.headers {
+                    hdrs.push((k.clone(), v.clone()));
+                }
+                let refs: Vec<(&str, &str)> =
+                    hdrs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                self.write_http(
+                    stream,
+                    vh.redirect_status,
+                    &refs,
+                    &[],
+                    CacheStatus::Bypass,
+                    is_tls,
+                    keep_alive,
+                );
+                let lat_us = start.elapsed().as_micros() as u64;
+                self.record_latency(lat_us);
+                if self.access_logging.load(Ordering::Relaxed) {
+                    println!(
+                        "[ACCESS] pop={} proto={} ip={} host={} method={} path={} status={} lat={}us",
+                        self.pop_id,
+                        if is_tls { "HTTPS" } else { "HTTP" },
+                        client_ip,
+                        req.host().unwrap_or("-"),
+                        req.method,
+                        req.raw_target,
+                        vh.redirect_status,
+                        lat_us
+                    );
+                }
+                return;
+            }
+        }
+
+        // 4) AVX2-Accelerated WAF Inspection
+        //    Security Hardening [M-01]: `waf_bypass_paths` requires STRICT exact path match,
+        //    empty query string, and ZERO path-traversal/separator smuggling sequences!
+        let low_target = req.raw_target.to_ascii_lowercase();
+        let target_has_traversal = req.raw_target.contains("..")
+            || req.raw_target.contains('\\')
+            || req.raw_target.contains("//")
+            || low_target.contains("%2e")
+            || low_target.contains("%2f")
+            || low_target.contains("%5c")
+            || low_target.contains("%00");
+        let bypass_waf = !target_has_traversal
+            && req.query.is_empty()
+            && vhost.as_ref().is_some_and(|vh| {
+                vh.waf_bypass_paths.iter().any(|p| req.path == *p)
+            });
+        if !bypass_waf {
+            let verdict = self.waf.inspect(req, client_ip);
+            if verdict.action == WafAction::Block {
+                self.ddos.record_waf_strike(client_ip);
+                let rules: Vec<String> = verdict.matches.iter().map(|m| m.rule_id.clone()).collect();
+                let rules_csv = rules.join(",");
+                self.record_event(
+                    client_ip,
+                    "WAF_BLOCK",
+                    format!("score={} rules=[{}]", verdict.total_score, rules_csv),
+                    &req.raw_target,
+                );
+                let body = format!(
+                    "{{\"error\":\"blocked_by_aegis_waf\",\"pop\":\"{}\",\"score\":{},\"rules\":\"{}\"}}",
+                    self.pop_id, verdict.total_score, rules_csv
+                );
+                self.write_http(
+                    stream,
+                    403,
+                    &[
+                        ("Content-Type", "application/json"),
+                        ("X-Aegis-WAF", "BLOCKED"),
+                        ("X-Aegis-WAF-Rules", &rules_csv),
+                    ],
+                    body.as_bytes(),
+                    CacheStatus::Bypass,
+                    is_tls,
+                    keep_alive,
+                );
+                self.record_latency(start.elapsed().as_micros() as u64);
+                return;
+            }
+        }
+
         // 5) Sandboxed Aegis-Workers Edge Compute Isolate
         let mut effective_target = req.raw_target.clone();
         let mut worker_headers: Vec<(String, String)> = Vec::new();
-        {
+        if self.worker_enabled.load(Ordering::Relaxed) {
             let rt = WorkerRuntime::new(Arc::clone(&self.kv));
             let compiled = self.worker.read().unwrap().clone();
             let wreq = WorkerRequest {
@@ -662,19 +842,96 @@ impl EdgePop {
             }
         }
 
+        // 5.5) Direct Zero-RAM Streaming Static / Large-File Vhost on Edge PoP
+        //      (e.g. downloads.guerrillacite.com serving 1.42 GB installers + latest.json)
+        if let Some(ref vh) = vhost {
+            if let Some(ref static_dir) = vh.static_dir {
+                let status = stream_static_file_http(
+                    stream,
+                    Path::new(static_dir),
+                    req,
+                    &self.pop_id,
+                    &self.region,
+                    &self.node_id,
+                    is_tls,
+                    keep_alive,
+                    vh.download_attachments,
+                    &vh.headers,
+                );
+                let lat_us = start.elapsed().as_micros() as u64;
+                self.record_latency(lat_us);
+                if self.access_logging.load(Ordering::Relaxed) {
+                    println!(
+                        "[ACCESS] pop={} proto={} ip={} host={} method={} path={} status={} mode=direct-stream lat={}us",
+                        self.pop_id,
+                        if is_tls { "HTTPS" } else { "HTTP" },
+                        client_ip,
+                        req.host().unwrap_or("-"),
+                        req.method,
+                        req.raw_target,
+                        status,
+                        lat_us
+                    );
+                }
+                return;
+            }
+        }
+
         // 6) Tiered Edge Cache (with Singleflight Coalescing) + Zero-Trust Origin Tunnel
         // Hardened RFC 9111 shared-cache guard: bypass shared cache whenever the
-        // client sends an `Authorization` header (prevents cross-user data leaks!).
-        let has_auth_hdr = req.header("authorization").is_some();
-        let is_cacheable_method = (req.method == "GET" || req.method == "HEAD") && !has_auth_hdr;
+        // client sends `Authorization` or `X-Admin-Token`, or when the vhost disables caching.
+        let vhost_allows_cache = vhost.as_ref().map(|v| v.cache).unwrap_or(true);
+        let has_auth_hdr = req.header("authorization").is_some()
+            || req.header("x-admin-token").is_some();
+        let is_cacheable_method =
+            vhost_allows_cache && (req.method == "GET" || req.method == "HEAD") && !has_auth_hdr;
         let host = req.host().unwrap_or("edge.aegis.local");
         let vary_key = req.header("accept-encoding").unwrap_or("");
         let ckey = cache_key(host, &req.method, &effective_target, vary_key);
         let inm = req.header("if-none-match");
 
+        // Strip untrusted client IP headers and inject verified edge client IP headers
+        let trust_hdrs = self.trust_client_ip_headers.load(Ordering::Relaxed);
+        let mut fwd_headers: Vec<(String, String)> = Vec::with_capacity(req.headers.len() + 4);
+        for (k, v) in &req.headers {
+            if !trust_hdrs
+                && matches!(
+                    k.as_str(),
+                    "x-forwarded-for"
+                        | "x-real-ip"
+                        | "x-aegis-client-ip"
+                        | "cf-connecting-ip"
+                        | "x-forwarded-proto"
+                )
+            {
+                continue;
+            }
+            fwd_headers.push((k.clone(), v.clone()));
+        }
+        let client_ip_s = client_ip.to_string();
+        fwd_headers.push(("x-real-ip".into(), client_ip_s.clone()));
+        fwd_headers.push(("x-aegis-client-ip".into(), client_ip_s.clone()));
+        fwd_headers.push(("x-forwarded-for".into(), client_ip_s));
+        fwd_headers.push((
+            "x-forwarded-proto".into(),
+            if is_tls { "https".into() } else { "http".into() },
+        ));
+
+        let preferred_origin = vhost.as_ref().and_then(|v| v.origin.as_deref());
+        let vhost_extra_headers = vhost
+            .as_ref()
+            .map(|v| v.headers.clone())
+            .unwrap_or_default();
+
         if is_cacheable_method {
             let fetch_res = self.cache.get_or_fetch(&ckey, &effective_target, inm, || {
-                self.fetch_from_hidden_origin(&req.method, &effective_target, &req.headers, &req.body)
+                self.fetch_from_hidden_origin(
+                    preferred_origin,
+                    &req.method,
+                    &effective_target,
+                    &fwd_headers,
+                    &req.body,
+                )
             });
             match fetch_res {
                 Ok((cached, status_kind)) => {
@@ -691,6 +948,11 @@ impl EdgePop {
                     } else {
                         let mut combined: Vec<(String, String)> = cached.headers.clone();
                         combined.extend(worker_headers);
+                        for (hk, hv) in &vhost_extra_headers {
+                            if !combined.iter().any(|(k, _)| k.eq_ignore_ascii_case(hk)) {
+                                combined.push((hk.clone(), hv.clone()));
+                            }
+                        }
                         if !combined.iter().any(|(k, _)| k.eq_ignore_ascii_case("etag")) {
                             combined.push(("ETag".into(), cached.etag.clone()));
                         }
@@ -708,11 +970,27 @@ impl EdgePop {
                 }
             }
         } else {
-            match self.fetch_from_hidden_origin(&req.method, &effective_target, &req.headers, &req.body) {
+            match self.fetch_from_hidden_origin(
+                preferred_origin,
+                &req.method,
+                &effective_target,
+                &fwd_headers,
+                &req.body,
+            ) {
                 Ok((status, mut hdrs, body)) => {
                     hdrs.extend(worker_headers);
+                    for (hk, hv) in &vhost_extra_headers {
+                        if !hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case(hk)) {
+                            hdrs.push((hk.clone(), hv.clone()));
+                        }
+                    }
                     let refs: Vec<(&str, &str)> = hdrs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-                    self.write_http(stream, status, &refs, &body, CacheStatus::Bypass, is_tls, keep_alive);
+                    let body_slice = if req.method == "HEAD" || status == 204 || status == 304 {
+                        &[][..]
+                    } else {
+                        &body[..]
+                    };
+                    self.write_http(stream, status, &refs, body_slice, CacheStatus::Bypass, is_tls, keep_alive);
                 }
                 Err(err) => {
                     let body = format!("{{\"error\":\"bad_gateway\",\"detail\":\"{err}\"}}");
@@ -725,10 +1003,11 @@ impl EdgePop {
         self.record_latency(lat_us);
         if self.access_logging.load(Ordering::Relaxed) {
             println!(
-                "[ACCESS] pop={} proto={} ip={} method={} path={} lat={}us",
+                "[ACCESS] pop={} proto={} ip={} host={} method={} path={} lat={}us",
                 self.pop_id,
                 if is_tls { "HTTPS" } else { "HTTP" },
                 client_ip,
+                req.host().unwrap_or("-"),
                 req.method,
                 req.raw_target,
                 lat_us
@@ -738,6 +1017,7 @@ impl EdgePop {
 
     fn fetch_from_hidden_origin(
         &self,
+        preferred_origin: Option<&str>,
         method: &str,
         target: &str,
         headers: &[(String, String)],
@@ -747,19 +1027,28 @@ impl EdgePop {
         if origins.is_empty() {
             return Err("no connected zero-trust origins".into());
         }
-        // Choose primary origin via Maglev consistent hash over request target
-        let ring = MaglevRing::with_table_size(origins.clone(), 257);
-        let primary = ring.lookup(target.as_bytes()).unwrap_or(&origins[0]).to_string();
 
-        // Try primary first, then fail over to any other healthy connected origin
-        let mut order = Vec::with_capacity(origins.len());
-        order.push(primary.clone());
-        for o in origins {
-            if o != primary {
-                order.push(o);
+        let order = if let Some(req_oid) = preferred_origin {
+            if origins.iter().any(|o| o == req_oid) {
+                vec![req_oid.to_string()]
+            } else {
+                return Err(format!("target origin '{req_oid}' is not connected"));
             }
-        }
+        } else {
+            // Choose primary origin via Maglev consistent hash over request target
+            let ring = MaglevRing::with_table_size(origins.clone(), 257);
+            let primary = ring.lookup(target.as_bytes()).unwrap_or(&origins[0]).to_string();
+            let mut list = Vec::with_capacity(origins.len());
+            list.push(primary.clone());
+            for o in origins {
+                if o != primary {
+                    list.push(o);
+                }
+            }
+            list
+        };
 
+        let timeout = Duration::from_secs(self.origin_timeout_secs.load(Ordering::Relaxed).max(1));
         let mut last_err = String::from("all origins unavailable");
         for oid in order {
             let breaker = {
@@ -781,7 +1070,7 @@ impl EdgePop {
                 target,
                 headers.to_vec(),
                 body.to_vec(),
-                Duration::from_secs(3),
+                timeout,
             ) {
                 Ok(resp) => {
                     if let Some(ref cb) = breaker {
@@ -812,15 +1101,27 @@ impl EdgePop {
     ) {
         let reason = match status {
             200 => "OK",
+            201 => "Created",
+            204 => "No Content",
+            206 => "Partial Content",
+            301 => "Moved Permanently",
+            302 => "Found",
             304 => "Not Modified",
+            307 => "Temporary Redirect",
+            308 => "Permanent Redirect",
             400 => "Bad Request",
             401 => "Unauthorized",
             403 => "Forbidden",
             404 => "Not Found",
+            405 => "Method Not Allowed",
             413 => "Payload Too Large",
+            416 => "Range Not Satisfiable",
+            421 => "Misdirected Request",
             429 => "Too Many Requests",
+            500 => "Internal Server Error",
             502 => "Bad Gateway",
             503 => "Service Unavailable",
+            504 => "Gateway Timeout",
             _ => "OK",
         };
         let conn_hdr = if keep_alive {
@@ -828,28 +1129,39 @@ impl EdgePop {
         } else {
             "Connection: close\r\n"
         };
-        let hsts_hdr = if is_tls {
+        let has_hsts = headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("strict-transport-security"));
+        let hsts_hdr = if is_tls && !has_hsts {
             "Strict-Transport-Security: max-age=31536000; includeSubDomains; preload\r\n"
         } else {
             ""
         };
+        let cl_hdr = if status == 204 {
+            String::new()
+        } else {
+            format!("Content-Length: {}\r\n", body.len())
+        };
         let mut out = format!(
-            "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nX-Aegis-PoP: {} ({})\r\nX-Aegis-NodeId: {}\r\nX-Aegis-Cache: {}\r\n{hsts_hdr}{conn_hdr}",
-            body.len(),
+            "HTTP/1.1 {status} {reason}\r\n{cl_hdr}X-Aegis-PoP: {} ({})\r\nX-Aegis-NodeId: {}\r\nX-Aegis-Cache: {}\r\n{hsts_hdr}{conn_hdr}",
             self.pop_id,
             self.region,
             self.node_id,
             cache_status.as_header_value()
         );
         for (k, v) in headers {
-            if k.eq_ignore_ascii_case("content-length") || k.eq_ignore_ascii_case("connection") {
+            if k.eq_ignore_ascii_case("content-length")
+                || k.eq_ignore_ascii_case("connection")
+                || !is_safe_header_token(k)
+                || !is_safe_header_token(v)
+            {
                 continue;
             }
             out.push_str(&format!("{k}: {v}\r\n"));
         }
         out.push_str("\r\n");
         let _ = stream.write_all(out.as_bytes());
-        if !body.is_empty() {
+        if status != 204 && status != 304 && !body.is_empty() {
             let _ = stream.write_all(body);
         }
         let _ = stream.flush();

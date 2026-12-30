@@ -438,3 +438,374 @@ fn production_supervised_origin_auto_heals_after_pop_reboot() {
     sup.stop();
     pop2.shutdown();
 }
+
+#[test]
+fn production_multidomain_sni_vhosts_streaming_range_redirects_and_headers() {
+    use aegis_edge::config::VhostSpec;
+    use aegis_edge::origin_proxy::{OriginRouteTarget, OriginVhostRouter};
+
+    let dir = unique_temp_dir("multidomain");
+    let gc_site = dir.join("site_guerrillacite");
+    let gl_site = dir.join("site_guerrillalawfare");
+    let dl_dir = dir.join("downloads");
+    fs::create_dir_all(&gc_site).unwrap();
+    fs::create_dir_all(&gl_site).unwrap();
+    fs::create_dir_all(&dl_dir).unwrap();
+
+    // Create site files + Cloudflare Pages _headers + a 400 KiB screenshot asset
+    fs::write(gc_site.join("index.html"), "<h1>GuerrillaCite</h1>").unwrap();
+    fs::write(
+        gc_site.join("_headers"),
+        "/*\n  Strict-Transport-Security: max-age=31536000; includeSubDomains\n  X-Frame-Options: DENY\n  Content-Security-Policy: default-src 'self'\n",
+    )
+    .unwrap();
+    let big_png: Vec<u8> = (0..(400 * 1024)).map(|i| (i % 251) as u8).collect();
+    fs::write(gc_site.join("shot.png"), &big_png).unwrap();
+
+    fs::write(gl_site.join("index.html"), "<h1>guerrillalawfare.legal</h1>").unwrap();
+    fs::write(gl_site.join("_headers"), "/*\n  X-Lawfare-Splash: 1\n").unwrap();
+
+    // Create downloads dir with latest.json + 2 MiB simulated installer .exe
+    fs::write(dl_dir.join("latest.json"), "{\"version\":\"1.3.2\"}").unwrap();
+    let fake_exe: Vec<u8> = (0..(2 * 1024 * 1024)).map(|i| ((i * 31) % 256) as u8).collect();
+    fs::write(dl_dir.join("GuerrillaCite-Setup-1.3.2-Thin.exe"), &fake_exe).unwrap();
+
+    // Start a real backend echoing X-Real-IP / X-Forwarded-For and handling OPTIONS 204
+    let billing_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let billing_addr = billing_listener.local_addr().unwrap();
+    let billing_stop = Arc::new(AtomicBool::new(false));
+    let b_stop_c = Arc::clone(&billing_stop);
+    let billing_thread = thread::spawn(move || {
+        while !b_stop_c.load(Ordering::Relaxed) {
+            if let Ok((mut s, _)) = billing_listener.accept() {
+                if b_stop_c.load(Ordering::Relaxed) {
+                    break;
+                }
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut rbuf = vec![0u8; 8192];
+                let n = s.read(&mut rbuf).unwrap_or(0);
+                let text = String::from_utf8_lossy(&rbuf[..n]).into_owned();
+                if text.starts_with("OPTIONS ") {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: https://guerrillacite.com\r\nConnection: close\r\n\r\n",
+                    );
+                } else {
+                    let mut real_ip = String::new();
+                    let mut cf_ip = String::new();
+                    for line in text.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("x-real-ip") {
+                                real_ip = v.trim().to_string();
+                            } else if k.eq_ignore_ascii_case("cf-connecting-ip") {
+                                cf_ip = v.trim().to_string();
+                            }
+                        }
+                    }
+                    let body = format!("{{\"real_ip\":\"{real_ip}\",\"cf_ip\":\"{cf_ip}\"}}");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+                let _ = s.flush();
+            }
+        }
+    });
+
+    // Boot EdgePop with multi-domain vhosts & dual SNI TLS certificates
+    let pop_id = NewnetIdentity::generate("pop-multi");
+    let origin_id = NewnetIdentity::generate("origin-multi");
+    let pq_psk = [0xA1u8; 32];
+    let gossip_secret = [0xA2u8; 32];
+    let mut allowed = HashMap::new();
+    allowed.insert("origin-multi".to_string(), origin_id.x25519_pub());
+
+    let dns = Arc::new(DnsEngine::new("guerrillacite.com"));
+    let pop = EdgePop::spawn(
+        "pop-multi",
+        &pop_id.node_id,
+        "us-east",
+        "127.0.0.1:0".parse().unwrap(),
+        TunnelKeypair::from_newnet_identity(&pop_id),
+        allowed,
+        pq_psk,
+        gossip_secret,
+        dns,
+        ShieldConfig::default(),
+        false,
+    )
+    .unwrap();
+    pop.set_worker_enabled(false);
+
+    // Configure all 4 domains' vhosts on EdgePop
+    let mut vh_gc = VhostSpec::new("guerrillacite.com");
+    vh_gc.aliases = vec!["www.guerrillacite.com".into()];
+    vh_gc.origin = Some("origin-multi".into());
+    pop.add_vhost(vh_gc);
+
+    let mut vh_bill = VhostSpec::new("billing.guerrillacite.com");
+    vh_bill.origin = Some("origin-multi".into());
+    vh_bill.cache = false;
+    vh_bill.waf_bypass_paths = vec!["/webhooks/stripe".into()];
+    pop.add_vhost(vh_bill);
+
+    let mut vh_dl = VhostSpec::new("downloads.guerrillacite.com");
+    vh_dl.static_dir = Some(dl_dir.to_string_lossy().into_owned());
+    vh_dl.download_attachments = true;
+    pop.add_vhost(vh_dl);
+
+    let mut vh_typo1 = VhostSpec::new("guerillacite.com");
+    vh_typo1.aliases = vec!["www.guerillacite.com".into()];
+    vh_typo1.redirect = Some("https://guerrillacite.com".into());
+    pop.add_vhost(vh_typo1);
+
+    let mut vh_gl = VhostSpec::new("guerrillalawfare.legal");
+    vh_gl.aliases = vec!["www.guerrillalawfare.legal".into()];
+    vh_gl.origin = Some("origin-multi".into());
+    pop.add_vhost(vh_gl);
+
+    let mut vh_typo2 = VhostSpec::new("guerillalawfare.legal");
+    vh_typo2.aliases = vec!["www.guerillalawfare.legal".into()];
+    vh_typo2.redirect = Some("https://guerrillalawfare.legal".into());
+    pop.add_vhost(vh_typo2);
+
+    // Primary cert for guerrillacite.com + separate SNI cert for guerrillalawfare.legal!
+    let (tls_mgr, gc_cert_pem, _) = TlsManager::generate_self_signed(&[
+        "guerrillacite.com".into(),
+        "www.guerrillacite.com".into(),
+        "billing.guerrillacite.com".into(),
+        "downloads.guerrillacite.com".into(),
+        "guerillacite.com".into(),
+    ])
+    .unwrap();
+    let (_, gl_cert_pem, gl_key_pem) = TlsManager::generate_self_signed(&[
+        "guerrillalawfare.legal".into(),
+        "www.guerrillalawfare.legal".into(),
+        "guerillalawfare.legal".into(),
+    ])
+    .unwrap();
+    tls_mgr
+        .add_sni_cert_from_pem_bytes(
+            &[
+                "guerrillalawfare.legal".into(),
+                "www.guerrillalawfare.legal".into(),
+                "guerillalawfare.legal".into(),
+            ],
+            gl_cert_pem.as_bytes(),
+            gl_key_pem.as_bytes(),
+        )
+        .unwrap();
+
+    let https_addr = pop
+        .attach_tls_listener("127.0.0.1:0".parse().unwrap(), Arc::new(tls_mgr))
+        .unwrap();
+
+    // Connect ONE multi-vhost OriginVhostRouter over encrypted tunnel
+    let mut router = OriginVhostRouter::new(None);
+    router.add_route("guerrillacite.com", OriginRouteTarget::StaticDir(gc_site.clone()));
+    router.add_route("www.guerrillacite.com", OriginRouteTarget::StaticDir(gc_site.clone()));
+    router.add_route("guerrillalawfare.legal", OriginRouteTarget::StaticDir(gl_site.clone()));
+    router.add_route("www.guerrillalawfare.legal", OriginRouteTarget::StaticDir(gl_site.clone()));
+    router.add_route(
+        "billing.guerrillacite.com",
+        OriginRouteTarget::UpstreamHttp {
+            addr: billing_addr,
+            host: format!("{billing_addr}"),
+            timeout: Duration::from_secs(5),
+        },
+    );
+    let router = Arc::new(router);
+    let origin = TunnelOriginHandle::connect(
+        "origin-multi",
+        pop.tunnel.local_addr,
+        TunnelKeypair::from_newnet_identity(&origin_id),
+        pop_id.x25519_pub(),
+        pq_psk,
+        move |req| router.handle(req),
+    )
+    .unwrap();
+
+    // Build TLS client trusting BOTH independent SNI certs!
+    let mut roots = RootCertStore::empty();
+    for pem in [&gc_cert_pem, &gl_cert_pem] {
+        let mut r = std::io::BufReader::new(pem.as_bytes());
+        for cert in rustls_pemfile::certs(&mut r) {
+            roots.add(cert.unwrap()).unwrap();
+        }
+    }
+    #[allow(deprecated)]
+    let client_cfg = Arc::new(
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+
+    let tls_fetch = |sni: &str, raw_req: &[u8]| -> (u16, String, Vec<u8>) {
+        let tcp = TcpStream::connect(https_addr).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let conn = ClientConnection::new(
+            Arc::clone(&client_cfg),
+            ServerName::try_from(sni.to_string()).unwrap(),
+        )
+        .unwrap();
+        let mut tls = StreamOwned::new(conn, tcp);
+        tls.write_all(raw_req).unwrap();
+        tls.flush().unwrap();
+        let mut leftover = Vec::new();
+        read_one_http_response(&mut tls, &mut leftover)
+    };
+
+    // 1) guerrillacite.com -> _headers applied, single HSTS, /_headers hidden (404), 400 KiB PNG intact!
+    let (st, hdr, body) = tls_fetch(
+        "guerrillacite.com",
+        b"GET / HTTP/1.1\r\nHost: guerrillacite.com\r\nUser-Agent: Mozilla/5.0\r\nAccept: text/html\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    assert_eq!(body, b"<h1>GuerrillaCite</h1>");
+    assert!(hdr.contains("X-Frame-Options: DENY"));
+    assert!(hdr.contains("Content-Security-Policy: default-src 'self'"));
+    assert_eq!(hdr.matches("Strict-Transport-Security:").count(), 1);
+
+    let (st_hidden, _, _) = tls_fetch(
+        "guerrillacite.com",
+        b"GET /_headers HTTP/1.1\r\nHost: guerrillacite.com\r\nUser-Agent: Mozilla/5.0\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(st_hidden, 404, "_headers config file must never be served");
+
+    let (st_png, _, body_png) = tls_fetch(
+        "guerrillacite.com",
+        b"GET /shot.png HTTP/1.1\r\nHost: guerrillacite.com\r\nUser-Agent: Mozilla/5.0\r\nAccept: image/png\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(st_png, 200);
+    assert_eq!(body_png, big_png, "400 KiB multi-fragment PNG must traverse AGT2 tunnel intact");
+
+    // 2) SNI switch to guerrillalawfare.legal -> distinct SNI cert + distinct static site!
+    let (st_gl, hdr_gl, body_gl) = tls_fetch(
+        "guerrillalawfare.legal",
+        b"GET / HTTP/1.1\r\nHost: guerrillalawfare.legal\r\nUser-Agent: Mozilla/5.0\r\nAccept: text/html\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(st_gl, 200);
+    assert_eq!(body_gl, b"<h1>guerrillalawfare.legal</h1>");
+    assert!(hdr_gl.contains("X-Lawfare-Splash: 1"));
+
+    // 3) 1-R typo domains return 301 permanent redirects preserving path + query!
+    let (st_r1, hdr_r1, _) = tls_fetch(
+        "guerillacite.com",
+        b"GET /pricing?ref=bar HTTP/1.1\r\nHost: guerillacite.com\r\nUser-Agent: Mozilla/5.0\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(st_r1, 301);
+    assert!(hdr_r1.contains("Location: https://guerrillacite.com/pricing?ref=bar"));
+
+    let (st_r2, hdr_r2, _) = tls_fetch(
+        "guerillalawfare.legal",
+        b"GET / HTTP/1.1\r\nHost: guerillalawfare.legal\r\nUser-Agent: Mozilla/5.0\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(st_r2, 301);
+    assert!(hdr_r2.contains("Location: https://guerrillalawfare.legal/"));
+
+    // 4) billing.guerrillacite.com -> strips spoofed CF-Connecting-IP/X-Real-IP, injects real IP,
+    //    allows WAF-bypassed /webhooks/stripe payload, and handles OPTIONS 204 cleanly!
+    let payload = b"{\"data\":{\"note\":\"{{stripe_template}}\"}}";
+    let post_req = format!(
+        "POST /webhooks/stripe HTTP/1.1\r\nHost: billing.guerrillacite.com\r\nUser-Agent: Stripe/1.0\r\nAccept: */*\r\nX-Real-IP: 1.2.3.4\r\nCF-Connecting-IP: 5.6.7.8\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    let mut full_post = post_req.into_bytes();
+    full_post.extend_from_slice(payload);
+    let (st_bill, _, body_bill) = tls_fetch("billing.guerrillacite.com", &full_post);
+    assert_eq!(st_bill, 200);
+    assert_eq!(
+        String::from_utf8_lossy(&body_bill),
+        "{\"real_ip\":\"127.0.0.1\",\"cf_ip\":\"\"}",
+        "spoofed client IP headers must be stripped and replaced with verified peer IP"
+    );
+
+    let (st_opt, hdr_opt, _) = tls_fetch(
+        "billing.guerrillacite.com",
+        b"OPTIONS /contact HTTP/1.1\r\nHost: billing.guerrillacite.com\r\nOrigin: https://guerrillacite.com\r\nUser-Agent: Mozilla/5.0\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(st_opt, 204);
+    assert!(hdr_opt.contains("204 No Content"));
+    assert!(hdr_opt.contains("Access-Control-Allow-Origin: https://guerrillacite.com"));
+
+    // 5) downloads.guerrillacite.com -> direct zero-RAM streaming of 2 MiB .exe + Range 206 + 416 + latest.json!
+    let (st_lat, hdr_lat, body_lat) = tls_fetch(
+        "downloads.guerrillacite.com",
+        b"GET /latest.json HTTP/1.1\r\nHost: downloads.guerrillacite.com\r\nUser-Agent: GuerrillaCite-Updater/1.3.2\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(st_lat, 200);
+    assert!(hdr_lat.contains("X-Aegis-Cache: DIRECT-STREAM"));
+    assert_eq!(body_lat, b"{\"version\":\"1.3.2\"}");
+
+    let (st_rng, hdr_rng, body_rng) = tls_fetch(
+        "downloads.guerrillacite.com",
+        b"GET /GuerrillaCite-Setup-1.3.2-Thin.exe HTTP/1.1\r\nHost: downloads.guerrillacite.com\r\nUser-Agent: Mozilla/5.0\r\nAccept: */*\r\nRange: bytes=1024-2047\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(st_rng, 206);
+    assert!(hdr_rng.contains("Content-Range: bytes 1024-2047/2097152"));
+    assert!(hdr_rng.contains("Content-Disposition: attachment; filename=\"GuerrillaCite-Setup-1.3.2-Thin.exe\""));
+    assert_eq!(body_rng, &fake_exe[1024..2048]);
+
+    let (st_416, _, _) = tls_fetch(
+        "downloads.guerrillacite.com",
+        b"GET /GuerrillaCite-Setup-1.3.2-Thin.exe HTTP/1.1\r\nHost: downloads.guerrillacite.com\r\nUser-Agent: Mozilla/5.0\r\nAccept: */*\r\nRange: bytes=999999999-\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(st_416, 416);
+
+    let (st_full, _, body_full) = tls_fetch(
+        "downloads.guerrillacite.com",
+        b"GET /GuerrillaCite-Setup-1.3.2-Thin.exe HTTP/1.1\r\nHost: downloads.guerrillacite.com\r\nUser-Agent: GuerrillaCite-Updater/1.3.2\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(st_full, 200);
+    assert_eq!(body_full, fake_exe);
+
+    // 6) Verify PopConfig + OriginConfig parsing of [vhost.*], [tls.sni], and `#` inside quotes!
+    let sample_pop = r#"
+[site]
+domain = "guerrillacite.com"
+origin_timeout_secs = 20
+enable_default_worker = false
+
+[tls.sni]
+cert = "guerrillalawfare.legal,www.guerrillalawfare.legal | /etc/le/gl/fullchain.pem | /etc/le/gl/privkey.pem"
+
+[vhost.guerrillacite.com]
+aliases = "www.guerrillacite.com"
+origin = "origin-main"
+header = "X-Link: https://guerrillacite.com/#download"
+
+[vhost.billing.guerrillacite.com]
+origin = "origin-main"
+cache = false
+waf_bypass_paths = "/webhooks/stripe"
+
+[vhost.guerillacite.com]
+aliases = "www.guerillacite.com"
+redirect = "https://guerrillacite.com"
+"#;
+    let parsed_pop = PopConfig::parse_str(sample_pop).unwrap();
+    assert_eq!(parsed_pop.origin_timeout_secs, 20);
+    assert!(!parsed_pop.enable_default_worker);
+    assert_eq!(parsed_pop.sni_certs.len(), 1);
+    assert_eq!(parsed_pop.vhosts.len(), 3);
+    assert_eq!(
+        parsed_pop.vhosts[0].headers[0].1,
+        "https://guerrillacite.com/#download"
+    );
+    assert!(!parsed_pop.vhosts[1].cache);
+    assert_eq!(parsed_pop.vhosts[1].waf_bypass_paths, vec!["/webhooks/stripe"]);
+    assert_eq!(
+        parsed_pop.vhosts[2].redirect.as_deref(),
+        Some("https://guerrillacite.com")
+    );
+
+    origin.stop();
+    pop.shutdown();
+    billing_stop.store(true, Ordering::Relaxed);
+    let _ = TcpStream::connect(billing_addr);
+    let _ = billing_thread.join();
+    let _ = fs::remove_dir_all(&dir);
+}

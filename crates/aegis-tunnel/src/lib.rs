@@ -477,6 +477,7 @@ const PT_PATH_CHALLENGE: u8 = 0x06;
 const PT_PATH_RESPONSE: u8 = 0x07;
 const PT_PING: u8 = 0x08;
 const PT_PONG: u8 = 0x09;
+const PT_NACK: u8 = 0x0A;
 
 #[derive(Clone)]
 pub struct TunnelKeypair {
@@ -953,11 +954,48 @@ fn decode_resp(b: &[u8]) -> Result<TunnelHttpResponse, &'static str> {
 }
 
 const MAX_INFLIGHT_REASM: usize = 64;
-const REASM_TTL: Duration = Duration::from_secs(5);
+const MAX_REASM_FRAGS: usize = 4096; // ~4.5 MiB max single tunnel HTTP message
+const REASM_TTL: Duration = Duration::from_secs(15);
+const NACK_IDLE_MS: u64 = 120;
+const NACK_MAX_INDICES: usize = 16; // bounded per-NACK resend count (anti-amplification)
+const NACK_MAX_RESENDS_PER_MSG: u8 = 4;
+const TX_CACHE_CAP: usize = 16;
+const TX_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024; // 8 MiB hard RAM cap per session
+const TX_CACHE_TTL: Duration = Duration::from_secs(10);
+const MAX_ORIGIN_WORKERS: usize = 128; // bounded concurrency guard against thread-exhaustion DoS
 
-/// Bounded TTL fragmenter/reassembler preventing incomplete-datagram OOM DoS.
+struct WorkerSlotGuard(Arc<std::sync::atomic::AtomicUsize>);
+impl Drop for WorkerSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_worker_slot(active: &Arc<std::sync::atomic::AtomicUsize>) -> Option<WorkerSlotGuard> {
+    let mut cur = active.load(Ordering::Relaxed);
+    loop {
+        if cur >= MAX_ORIGIN_WORKERS {
+            return None;
+        }
+        match active.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return Some(WorkerSlotGuard(Arc::clone(active))),
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+struct ReasmEntry {
+    first_seen: Instant,
+    last_rx: Instant,
+    last_nack: Instant,
+    received: u16,
+    chunks: Vec<Option<Vec<u8>>>,
+}
+
+/// Bounded TTL fragmenter/reassembler preventing incomplete-datagram OOM DoS
+/// while supporting selective `PT_NACK` recovery on lossy WAN UDP links.
 struct Reassembler {
-    parts: HashMap<u64, (Instant, u16, Vec<Option<Vec<u8>>>)>,
+    parts: HashMap<u64, ReasmEntry>,
 }
 
 impl Reassembler {
@@ -974,7 +1012,7 @@ impl Reassembler {
         let msg_id = u64::from_le_bytes(frame[0..8].try_into().unwrap());
         let idx = u16::from_le_bytes(frame[8..10].try_into().unwrap()) as usize;
         let total = u16::from_le_bytes(frame[10..12].try_into().unwrap()) as usize;
-        if total == 0 || idx >= total || total > 512 {
+        if total == 0 || idx >= total || total > MAX_REASM_FRAGS {
             return None;
         }
         if total == 1 {
@@ -983,31 +1021,207 @@ impl Reassembler {
         let now = Instant::now();
         // Evict stale incomplete fragments and enforce hard cap
         if self.parts.len() >= MAX_INFLIGHT_REASM && !self.parts.contains_key(&msg_id) {
-            self.parts.retain(|_, (ts, _, _)| now.duration_since(*ts) < REASM_TTL);
+            self.parts
+                .retain(|_, e| now.duration_since(e.first_seen) < REASM_TTL);
             if self.parts.len() >= MAX_INFLIGHT_REASM {
                 return None;
             }
         }
-        let entry = self
-            .parts
-            .entry(msg_id)
-            .or_insert_with(|| (now, 0, vec![None; total]));
-        if entry.2.len() != total {
+        let entry = self.parts.entry(msg_id).or_insert_with(|| ReasmEntry {
+            first_seen: now,
+            last_rx: now,
+            last_nack: now,
+            received: 0,
+            chunks: vec![None; total],
+        });
+        if entry.chunks.len() != total {
             return None;
         }
-        if entry.2[idx].is_none() {
-            entry.2[idx] = Some(frame[12..].to_vec());
-            entry.1 += 1;
+        entry.last_rx = now;
+        if entry.chunks[idx].is_none() {
+            entry.chunks[idx] = Some(frame[12..].to_vec());
+            entry.received += 1;
         }
-        if entry.1 as usize == total {
-            let (_, _, chunks) = self.parts.remove(&msg_id).unwrap();
+        if entry.received as usize == total {
+            let done = self.parts.remove(&msg_id).unwrap();
             let mut full = Vec::new();
-            for c in chunks {
+            for c in done.chunks {
                 full.extend_from_slice(&c.unwrap());
             }
             return Some(full);
         }
         None
+    }
+
+    /// Return `(msg_id, missing_indices)` for stalled multi-fragment messages so
+    /// the receiver can request selective `PT_NACK` retransmission over WAN links.
+    fn collect_nacks(&mut self) -> Vec<(u64, Vec<u16>)> {
+        let now = Instant::now();
+        self.parts
+            .retain(|_, e| now.duration_since(e.first_seen) < REASM_TTL);
+        let idle = Duration::from_millis(NACK_IDLE_MS);
+        let mut out = Vec::new();
+        for (&msg_id, e) in self.parts.iter_mut() {
+            if now.duration_since(e.last_rx) >= idle && now.duration_since(e.last_nack) >= idle {
+                let mut missing = Vec::new();
+                for (i, slot) in e.chunks.iter().enumerate() {
+                    if slot.is_none() {
+                        missing.push(i as u16);
+                        if missing.len() >= NACK_MAX_INDICES {
+                            break;
+                        }
+                    }
+                }
+                if !missing.is_empty() {
+                    e.last_nack = now;
+                    out.push((msg_id, missing));
+                }
+            }
+        }
+        out
+    }
+}
+
+struct TxCacheEntry {
+    ts: Instant,
+    bytes: usize,
+    nack_resends: u8,
+    frags: Vec<Vec<u8>>,
+}
+
+struct RecentTxCache {
+    entries: HashMap<u64, TxCacheEntry>,
+    total_bytes: usize,
+}
+
+impl RecentTxCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+        }
+    }
+
+    fn evict_expired(&mut self, now: Instant) {
+        let mut removed_bytes = 0usize;
+        self.entries.retain(|_, e| {
+            let keep = now.duration_since(e.ts) < TX_CACHE_TTL;
+            if !keep {
+                removed_bytes += e.bytes;
+            }
+            keep
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+    }
+
+    fn evict_oldest(&mut self) -> bool {
+        if let Some(oldest_k) = self
+            .entries
+            .iter()
+            .min_by_key(|(_, e)| e.ts)
+            .map(|(&k, _)| k)
+        {
+            if let Some(old) = self.entries.remove(&oldest_k) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn insert(&mut self, msg_id: u64, frags: Vec<Vec<u8>>) {
+        if frags.len() <= 1 {
+            return;
+        }
+        let msg_bytes: usize = frags.iter().map(|f| f.len()).sum();
+        if msg_bytes > TX_CACHE_MAX_BYTES {
+            return;
+        }
+        let now = Instant::now();
+        self.evict_expired(now);
+        while self.entries.len() >= TX_CACHE_CAP
+            || self.total_bytes.saturating_add(msg_bytes) > TX_CACHE_MAX_BYTES
+        {
+            if !self.evict_oldest() {
+                break;
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(msg_bytes);
+        self.entries.insert(
+            msg_id,
+            TxCacheEntry {
+                ts: now,
+                bytes: msg_bytes,
+                nack_resends: 0,
+                frags,
+            },
+        );
+    }
+
+    fn get_missing(&mut self, msg_id: u64, indices: &[u16]) -> Vec<Vec<u8>> {
+        let now = Instant::now();
+        self.evict_expired(now);
+        let Some(entry) = self.entries.get_mut(&msg_id) else {
+            return Vec::new();
+        };
+        if entry.nack_resends >= NACK_MAX_RESENDS_PER_MSG {
+            return Vec::new();
+        }
+        entry.nack_resends += 1;
+        indices
+            .iter()
+            .take(NACK_MAX_INDICES)
+            .filter_map(|&idx| entry.frags.get(idx as usize).cloned())
+            .collect()
+    }
+}
+
+fn encode_nack(msg_id: u64, missing: &[u16]) -> Vec<u8> {
+    let take = missing.len().min(NACK_MAX_INDICES);
+    let mut b = Vec::with_capacity(10 + take * 2);
+    b.extend_from_slice(&msg_id.to_le_bytes());
+    b.extend_from_slice(&(take as u16).to_le_bytes());
+    for &idx in &missing[..take] {
+        b.extend_from_slice(&idx.to_le_bytes());
+    }
+    b
+}
+
+fn decode_nack(pt: &[u8]) -> Option<(u64, Vec<u16>)> {
+    if pt.len() < 10 {
+        return None;
+    }
+    let msg_id = u64::from_le_bytes(pt[0..8].try_into().ok()?);
+    let cnt = u16::from_le_bytes(pt[8..10].try_into().ok()?) as usize;
+    if cnt == 0 || cnt > NACK_MAX_INDICES || pt.len() < 10 + cnt * 2 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(cnt);
+    for i in 0..cnt {
+        let off = 10 + i * 2;
+        let idx = u16::from_le_bytes(pt[off..off + 2].try_into().ok()?);
+        if !out.contains(&idx) {
+            out.push(idx);
+        }
+    }
+    Some((msg_id, out))
+}
+
+fn send_fragments_paced(
+    sock: &UdpSocket,
+    peer: SocketAddr,
+    sid: u32,
+    cipher: &mut TunnelCipher,
+    frags: &[Vec<u8>],
+) {
+    let pace = frags.len() > 32;
+    for (i, f) in frags.iter().enumerate() {
+        let pkt = cipher.seal(sid, PT_DATA, f);
+        let _ = sock.send_to(&pkt, peer);
+        if pace && (i & 15) == 15 {
+            thread::sleep(Duration::from_micros(150));
+        }
     }
 }
 
@@ -1039,6 +1253,7 @@ struct EdgeSession {
     cipher: TunnelCipher,
     pending_migration: Option<(SocketAddr, [u8; 8])>,
     reassembler: Reassembler,
+    tx_cache: RecentTxCache,
     last_seen: Instant,
 }
 
@@ -1115,6 +1330,21 @@ impl TunnelEdge {
                         if e.kind() == std::io::ErrorKind::WouldBlock
                             || e.kind() == std::io::ErrorKind::TimedOut =>
                     {
+                        let sess_list: Vec<Arc<Mutex<EdgeSession>>> =
+                            sess_rx.read().unwrap().values().cloned().collect();
+                        for sess_arc in sess_list {
+                            let mut s = sess_arc.lock().unwrap();
+                            let nacks = s.reassembler.collect_nacks();
+                            if !nacks.is_empty() {
+                                let peer = s.peer;
+                                let s_sid = s.sid;
+                                for (msg_id, missing) in nacks {
+                                    let payload = encode_nack(msg_id, &missing);
+                                    let pkt = s.cipher.seal(s_sid, PT_NACK, &payload);
+                                    let _ = sock_rx.send_to(&pkt, peer);
+                                }
+                            }
+                        }
                         continue;
                     }
                     Err(_) => break,
@@ -1193,6 +1423,7 @@ impl TunnelEdge {
                             cipher,
                             pending_migration: None,
                             reassembler: Reassembler::new(),
+                            tx_cache: RecentTxCache::new(),
                             last_seen: Instant::now(),
                         }));
                         sess_rx.write().unwrap().insert(sid, sess);
@@ -1205,7 +1436,7 @@ impl TunnelEdge {
                         let _ = sock_rx.send_to(&out, peer);
                         hs_rx.fetch_add(1, Ordering::Relaxed);
                     }
-                    PT_DATA | PT_PATH_RESPONSE | PT_PING => {
+                    PT_DATA | PT_PATH_RESPONSE | PT_PING | PT_NACK => {
                         if n < 17 + 16 {
                             continue;
                         }
@@ -1245,6 +1476,12 @@ impl TunnelEdge {
                             let s_sid = s.sid;
                             let pong = s.cipher.seal(s_sid, PT_PONG, &pt);
                             let _ = sock_rx.send_to(&pong, peer);
+                        } else if pt_type == PT_NACK {
+                            if let Some((msg_id, missing)) = decode_nack(&pt) {
+                                let resend = s.tx_cache.get_missing(msg_id, &missing);
+                                let s_sid = s.sid;
+                                send_fragments_paced(&sock_rx, peer, s_sid, &mut s.cipher, &resend);
+                            }
                         } else if pt_type == PT_DATA {
                             if let Some(full_msg) = s.reassembler.feed(&pt) {
                                 if let Ok(resp) = decode_resp(&full_msg) {
@@ -1331,10 +1568,8 @@ impl TunnelEdge {
             let mut s = sess_arc.lock().unwrap();
             let peer = s.peer;
             let s_sid = s.sid;
-            for f in frags {
-                let pkt = s.cipher.seal(s_sid, PT_DATA, &f);
-                let _ = self.socket.send_to(&pkt, peer);
-            }
+            send_fragments_paced(&self.socket, peer, s_sid, &mut s.cipher, &frags);
+            s.tx_cache.insert(req_id, frags);
         }
         self.requests_proxied.fetch_add(1, Ordering::Relaxed);
 
@@ -1506,6 +1741,9 @@ impl TunnelOriginHandle {
         let sock_w = Arc::clone(&socket);
         let cipher_w = Arc::clone(&cipher);
         let sd_w = Arc::clone(&shutdown);
+        let handler = Arc::new(handler);
+        let tx_cache = Arc::new(Mutex::new(RecentTxCache::new()));
+        let active_workers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         let worker = thread::spawn(move || {
             let mut rbuf = [0u8; 2048];
@@ -1520,6 +1758,14 @@ impl TunnelOriginHandle {
                         if e.kind() == std::io::ErrorKind::WouldBlock
                             || e.kind() == std::io::ErrorKind::TimedOut =>
                     {
+                        let nacks = reasm.collect_nacks();
+                        if !nacks.is_empty() {
+                            let mut c = cipher_w.lock().unwrap();
+                            for (msg_id, missing) in nacks {
+                                let pkt = c.seal(sid, PT_NACK, &encode_nack(msg_id, &missing));
+                                let _ = cur_sock.send_to(&pkt, edge_addr);
+                            }
+                        }
                         continue;
                     }
                     Err(_) => break,
@@ -1536,15 +1782,43 @@ impl TunnelOriginHandle {
                         let reply = cipher_w.lock().unwrap().seal(sid, PT_PATH_RESPONSE, &pt);
                         let _ = cur_sock.send_to(&reply, peer);
                     }
+                    PT_NACK => {
+                        if let Some((msg_id, missing)) = decode_nack(&pt) {
+                            let resend = tx_cache.lock().unwrap().get_missing(msg_id, &missing);
+                            let mut c = cipher_w.lock().unwrap();
+                            send_fragments_paced(&cur_sock, peer, sid, &mut c, &resend);
+                        }
+                    }
                     PT_DATA => {
                         if let Some(full) = reasm.feed(&pt) {
                             if let Ok(req) = decode_req(&full) {
-                                let resp = handler(req);
-                                let wire = encode_resp(&resp);
-                                let frags = split_fragments(resp.req_id, &wire);
-                                for f in frags {
-                                    let pkt = cipher_w.lock().unwrap().seal(sid, PT_DATA, &f);
-                                    let _ = cur_sock.send_to(&pkt, peer);
+                                if let Some(slot_guard) = try_acquire_worker_slot(&active_workers) {
+                                    let h_c = Arc::clone(&handler);
+                                    let c_c = Arc::clone(&cipher_w);
+                                    let s_c = Arc::clone(&sock_w);
+                                    let tx_c = Arc::clone(&tx_cache);
+                                    thread::spawn(move || {
+                                        let _guard = slot_guard;
+                                        let resp = h_c(req);
+                                        let wire = encode_resp(&resp);
+                                        let frags = split_fragments(resp.req_id, &wire);
+                                        let send_sock = Arc::clone(&s_c.read().unwrap());
+                                        {
+                                            let mut c = c_c.lock().unwrap();
+                                            send_fragments_paced(&send_sock, peer, sid, &mut c, &frags);
+                                        }
+                                        tx_c.lock().unwrap().insert(resp.req_id, frags);
+                                    });
+                                } else {
+                                    let overload = TunnelHttpResponse {
+                                        req_id: req.req_id,
+                                        status: 503,
+                                        headers: vec![("Content-Type".into(), "application/json".into())],
+                                        body: b"{\"error\":\"origin_overloaded\"}".to_vec(),
+                                    };
+                                    let frags = split_fragments(overload.req_id, &encode_resp(&overload));
+                                    let mut c = cipher_w.lock().unwrap();
+                                    send_fragments_paced(&cur_sock, peer, sid, &mut c, &frags);
                                 }
                             }
                         }
@@ -1703,7 +1977,7 @@ impl SupervisedOriginHandle {
             let mut rbuf = [0u8; 2048];
 
             while !sd_w.load(Ordering::Relaxed) {
-                let (sock, sid, mut cipher) = match perform_origin_handshake(
+                let (sock_raw, sid, cipher_raw) = match perform_origin_handshake(
                     &origin_id,
                     edge_addr,
                     &origin_keypair,
@@ -1720,6 +1994,10 @@ impl SupervisedOriginHandle {
                         continue;
                     }
                 };
+                let sock = Arc::new(sock_raw);
+                let cipher = Arc::new(Mutex::new(cipher_raw));
+                let tx_cache = Arc::new(Mutex::new(RecentTxCache::new()));
+                let active_workers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
                 if has_connected_once {
                     let rc = recon_w.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1741,7 +2019,7 @@ impl SupervisedOriginHandle {
 
                 while !sd_w.load(Ordering::Relaxed) {
                     if last_ping.elapsed() >= heartbeat_interval {
-                        let ping = cipher.seal(sid, PT_PING, &ping_seq.to_le_bytes());
+                        let ping = cipher.lock().unwrap().seal(sid, PT_PING, &ping_seq.to_le_bytes());
                         ping_seq += 1;
                         let _ = sock.send_to(&ping, edge_addr);
                         last_ping = Instant::now();
@@ -1756,7 +2034,8 @@ impl SupervisedOriginHandle {
 
                     match sock.recv_from(&mut rbuf) {
                         Ok((n, peer)) => {
-                            let Ok((ptype, rsid, _, pt)) = cipher.open(&rbuf[..n]) else {
+                            let opened = { cipher.lock().unwrap().open(&rbuf[..n]) };
+                            let Ok((ptype, rsid, _, pt)) = opened else {
                                 continue;
                             };
                             if rsid != sid {
@@ -1766,18 +2045,55 @@ impl SupervisedOriginHandle {
                             match ptype {
                                 PT_PONG => {}
                                 PT_PATH_CHALLENGE => {
-                                    let reply = cipher.seal(sid, PT_PATH_RESPONSE, &pt);
+                                    let reply = cipher.lock().unwrap().seal(sid, PT_PATH_RESPONSE, &pt);
                                     let _ = sock.send_to(&reply, peer);
+                                }
+                                PT_NACK => {
+                                    if let Some((msg_id, missing)) = decode_nack(&pt) {
+                                        let resend = tx_cache.lock().unwrap().get_missing(msg_id, &missing);
+                                        let mut c = cipher.lock().unwrap();
+                                        send_fragments_paced(&sock, peer, sid, &mut c, &resend);
+                                    }
                                 }
                                 PT_DATA => {
                                     if let Some(full) = reasm.feed(&pt) {
                                         if let Ok(req) = decode_req(&full) {
-                                            let resp = handler(req);
-                                            let wire = encode_resp(&resp);
-                                            let frags = split_fragments(resp.req_id, &wire);
-                                            for f in frags {
-                                                let pkt = cipher.seal(sid, PT_DATA, &f);
-                                                let _ = sock.send_to(&pkt, peer);
+                                            // Bounded worker dispatch so slow upstream calls
+                                            // never block heartbeats AND floods cannot exhaust threads!
+                                            if let Some(slot_guard) =
+                                                try_acquire_worker_slot(&active_workers)
+                                            {
+                                                let h_c = Arc::clone(&handler);
+                                                let c_c = Arc::clone(&cipher);
+                                                let s_c = Arc::clone(&sock);
+                                                let tx_c = Arc::clone(&tx_cache);
+                                                thread::spawn(move || {
+                                                    let _guard = slot_guard;
+                                                    let resp = h_c(req);
+                                                    let wire = encode_resp(&resp);
+                                                    let frags = split_fragments(resp.req_id, &wire);
+                                                    {
+                                                        let mut c = c_c.lock().unwrap();
+                                                        send_fragments_paced(&s_c, peer, sid, &mut c, &frags);
+                                                    }
+                                                    tx_c.lock().unwrap().insert(resp.req_id, frags);
+                                                });
+                                            } else {
+                                                let overload = TunnelHttpResponse {
+                                                    req_id: req.req_id,
+                                                    status: 503,
+                                                    headers: vec![(
+                                                        "Content-Type".into(),
+                                                        "application/json".into(),
+                                                    )],
+                                                    body: b"{\"error\":\"origin_overloaded\"}".to_vec(),
+                                                };
+                                                let frags = split_fragments(
+                                                    overload.req_id,
+                                                    &encode_resp(&overload),
+                                                );
+                                                let mut c = cipher.lock().unwrap();
+                                                send_fragments_paced(&sock, peer, sid, &mut c, &frags);
                                             }
                                         }
                                     }
@@ -1787,7 +2103,17 @@ impl SupervisedOriginHandle {
                         }
                         Err(ref e)
                             if e.kind() == std::io::ErrorKind::WouldBlock
-                                || e.kind() == std::io::ErrorKind::TimedOut => {}
+                                || e.kind() == std::io::ErrorKind::TimedOut =>
+                        {
+                            let nacks = reasm.collect_nacks();
+                            if !nacks.is_empty() {
+                                let mut c = cipher.lock().unwrap();
+                                for (msg_id, missing) in nacks {
+                                    let pkt = c.seal(sid, PT_NACK, &encode_nack(msg_id, &missing));
+                                    let _ = sock.send_to(&pkt, edge_addr);
+                                }
+                            }
+                        }
                         Err(_) => {
                             conn_w.store(false, Ordering::Relaxed);
                             break;

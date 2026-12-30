@@ -1,11 +1,15 @@
 //! `aegis-pop`: Standalone Production Edge Point-of-Presence Daemon for RedeemedAegis.
 //!
-//! Serves real public websites (e.g. `guerrillacite.com`) with:
-//! - Native **TLS 1.3 (`rustls`) HTTPS** on `:443` with automatic zero-downtime
-//!   Let's Encrypt certificate hot-reloading (`fullchain.pem` mtime watcher)
+//! Serves real multi-domain public websites (e.g. `guerrillacite.com`,
+//! `billing.guerrillacite.com`, `downloads.guerrillacite.com`, `guerillacite.com`,
+//! `guerrillalawfare.legal`, `guerillalawfare.legal`) with:
+//! - Native **TLS 1.3 (`rustls`) HTTPS** on `:443` with multi-domain **SNI** and
+//!   automatic zero-downtime Let's Encrypt certificate hot-reloading
 //! - Port `:80` **ACME HTTP-01** responder + automatic `301` HTTPS redirect
+//! - **Per-Host Virtual Routing**: hidden `newnet` origins, direct zero-RAM
+//!   large-file streaming (`Range`/`206` for 1.42 GB installers), and `301` redirects
 //! - **HTTP/1.1 Keep-Alive**, AVX2 WAF + CIDR DSL, DDoS shield, Singleflight Cache
-//! - **Authoritative UDP/TCP DNS + DoH + Ed25519 DNSSEC**
+//! - Optional **Authoritative UDP/TCP DNS + DoH + Ed25519 DNSSEC**
 //! - Outbound-only **Zero-Trust `newnet` / `AGT2` UDP Origin Tunnel** (`:7443`)
 //!
 //! Usage:
@@ -18,7 +22,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use aegis_ddos::ShieldConfig;
 use aegis_dns::{DnsEngine, DnsServerHandle};
@@ -58,26 +62,34 @@ fn main() {
         rand::thread_rng().fill_bytes(&mut k);
         k
     } else {
-        decode_hex_32(&cfg.gossip_secret_hex, "gossip_secret_hex").expect("invalid gossip_secret_hex")
+        decode_hex_32(&cfg.gossip_secret_hex, "gossip_secret_hex")
+            .expect("invalid gossip_secret_hex")
     };
 
     let allowed_origins = cfg
         .parsed_allowed_origins()
         .expect("parse [origins] x25519 keys");
 
-    // 1) Authoritative DNS + Ed25519 DNSSEC
+    // 1) Optional Authoritative DNS + Ed25519 DNSSEC (skipped when dns_udp_bind is empty,
+    //    e.g. when using Porkbun Free DNS externally)
     let dns = Arc::new(DnsEngine::new(&cfg.domain));
     cfg.populate_dns(&dns).expect("populate DNS zone");
-    let dns_udp: SocketAddr = cfg.dns_udp_bind.parse().expect("invalid dns_udp_bind");
-    let dns_tcp: Option<SocketAddr> = if cfg.dns_tcp_bind.is_empty() {
-        None
+    let dns_srv = if !cfg.dns_udp_bind.is_empty() {
+        let dns_udp: SocketAddr = cfg.dns_udp_bind.parse().expect("invalid dns_udp_bind");
+        let dns_tcp: Option<SocketAddr> = if cfg.dns_tcp_bind.is_empty() {
+            None
+        } else {
+            Some(cfg.dns_tcp_bind.parse().expect("invalid dns_tcp_bind"))
+        };
+        Some(
+            DnsServerHandle::spawn(Arc::clone(&dns), dns_udp, dns_tcp)
+                .expect("bind authoritative DNS server"),
+        )
     } else {
-        Some(cfg.dns_tcp_bind.parse().expect("invalid dns_tcp_bind"))
+        None
     };
-    let dns_srv = DnsServerHandle::spawn(Arc::clone(&dns), dns_udp, dns_tcp)
-        .expect("bind authoritative DNS server");
 
-    // 2) Edge PoP Core + Zero-Trust Tunnel Listener
+    // 2) Edge PoP Core + Zero-Trust Tunnel Listener + Multi-Vhost Table
     let mut shield_cfg = ShieldConfig::default();
     shield_cfg.per_ip_rps = cfg.per_ip_rps;
     shield_cfg.per_ip_burst = cfg.per_ip_burst;
@@ -102,65 +114,145 @@ fn main() {
     .expect("spawn EdgePop");
 
     pop.set_access_logging(true);
+    pop.set_worker_enabled(cfg.enable_default_worker);
+    pop.set_origin_timeout_secs(cfg.origin_timeout_secs);
+    let reject_unknown = cfg
+        .reject_unknown_hosts
+        .unwrap_or(!cfg.vhosts.is_empty());
+    pop.set_reject_unknown_hosts(reject_unknown);
     pop.waf.set_mode(cfg.parsed_waf_mode());
     for rule in cfg.parsed_custom_rules().expect("parse custom WAF rules") {
         pop.waf.add_custom_rule(rule);
     }
+    for vh in &cfg.vhosts {
+        pop.add_vhost(vh.clone());
+    }
 
-    // 3) Native TLS 1.3 (`rustls`) HTTPS Listener + Automatic Cert Hot-Reloader
+    // 3) Native TLS 1.3 (`rustls`) HTTPS Listener + Multi-Domain SNI + Automatic Hot-Reloader
     let https_bind: SocketAddr = cfg.https_bind.parse().expect("invalid https_bind");
-    let tls_mgr = if !cfg.cert_pem.is_empty() && !cfg.key_pem.is_empty() && Path::new(&cfg.cert_pem).exists() {
+    let tls_mgr = if !cfg.cert_pem.is_empty()
+        && !cfg.key_pem.is_empty()
+        && Path::new(&cfg.cert_pem).exists()
+    {
         Arc::new(
             TlsManager::from_pem_files(Path::new(&cfg.cert_pem), Path::new(&cfg.key_pem))
                 .expect("load TLS PEM cert/key"),
         )
     } else if cfg.auto_self_signed {
-        let (mgr, _, _) = TlsManager::generate_self_signed(&[
-            cfg.domain.clone(),
-            format!("www.{}", cfg.domain),
-        ])
-        .expect("generate self-signed TLS cert");
+        let mut san_domains = vec![cfg.domain.clone(), format!("www.{}", cfg.domain)];
+        for vh in &cfg.vhosts {
+            if !san_domains.contains(&vh.host) {
+                san_domains.push(vh.host.clone());
+            }
+            for al in &vh.aliases {
+                if !san_domains.contains(al) {
+                    san_domains.push(al.clone());
+                }
+            }
+        }
+        let (mgr, _, _) = TlsManager::generate_self_signed(&san_domains)
+            .expect("generate self-signed TLS cert");
         Arc::new(mgr)
     } else {
         panic!("TLS cert/key missing and auto_self_signed = false");
     };
 
+    for sni in &cfg.sni_certs {
+        if Path::new(&sni.cert_pem).exists() && Path::new(&sni.key_pem).exists() {
+            tls_mgr
+                .add_sni_cert_from_pem_files(
+                    &sni.hostnames,
+                    Path::new(&sni.cert_pem),
+                    Path::new(&sni.key_pem),
+                )
+                .unwrap_or_else(|e| panic!("load SNI cert for {:?}: {e}", sni.hostnames));
+        } else {
+            eprintln!(
+                "[TLS] Warning: SNI cert for {:?} not found yet ({}) — will hot-load when created",
+                sni.hostnames, sni.cert_pem
+            );
+        }
+    }
+
     let https_addr = pop
         .attach_tls_listener(https_bind, Arc::clone(&tls_mgr))
         .expect("bind TLS 1.3 HTTPS listener");
 
-    // Watch cert PEM mtime every 60s for zero-downtime `certbot renew` hot-reload
-    if !cfg.cert_pem.is_empty() && !cfg.key_pem.is_empty() {
-        let cert_p = PathBuf::from(&cfg.cert_pem);
-        let key_p = PathBuf::from(&cfg.key_pem);
-        let tls_w = Arc::clone(&tls_mgr);
-        thread::spawn(move || {
-            let mut last_mod = fs::metadata(&cert_p).and_then(|m| m.modified()).ok();
-            loop {
-                thread::sleep(Duration::from_secs(60));
-                let cur_mod = fs::metadata(&cert_p).and_then(|m| m.modified()).ok();
-                if cur_mod.is_some() && cur_mod != last_mod {
-                    match tls_w.reload_from_pem_files(&cert_p, &key_p) {
-                        Ok(()) => {
-                            println!("[TLS] Hot-reloaded renewed certificate from {}", cert_p.display());
-                            last_mod = cur_mod;
+    // Watch primary cert + all SNI cert PEM mtimes every 60s for zero-downtime `certbot renew`
+    {
+        let primary_cert = if !cfg.cert_pem.is_empty() && !cfg.key_pem.is_empty() {
+            Some((PathBuf::from(&cfg.cert_pem), PathBuf::from(&cfg.key_pem)))
+        } else {
+            None
+        };
+        let sni_list = cfg.sni_certs.clone();
+        if primary_cert.is_some() || !sni_list.is_empty() {
+            let tls_w = Arc::clone(&tls_mgr);
+            thread::spawn(move || {
+                let mut last_primary: Option<SystemTime> = primary_cert
+                    .as_ref()
+                    .and_then(|(c, _)| fs::metadata(c).and_then(|m| m.modified()).ok());
+                let mut last_sni: Vec<Option<SystemTime>> = sni_list
+                    .iter()
+                    .map(|s| fs::metadata(&s.cert_pem).and_then(|m| m.modified()).ok())
+                    .collect();
+                loop {
+                    thread::sleep(Duration::from_secs(60));
+                    if let Some((ref cp, ref kp)) = primary_cert {
+                        let cur = fs::metadata(cp).and_then(|m| m.modified()).ok();
+                        if cur.is_some() && cur != last_primary {
+                            match tls_w.reload_from_pem_files(cp, kp) {
+                                Ok(()) => {
+                                    println!(
+                                        "[TLS] Hot-reloaded renewed default cert from {}",
+                                        cp.display()
+                                    );
+                                    last_primary = cur;
+                                }
+                                Err(e) => eprintln!("[TLS] Default cert reload failed: {e}"),
+                            }
                         }
-                        Err(e) => eprintln!("[TLS] Cert reload failed: {e}"),
+                    }
+                    for (idx, sni) in sni_list.iter().enumerate() {
+                        let cp = Path::new(&sni.cert_pem);
+                        let kp = Path::new(&sni.key_pem);
+                        let cur = fs::metadata(cp).and_then(|m| m.modified()).ok();
+                        if cur.is_some() && cur != last_sni[idx] {
+                            match tls_w.add_sni_cert_from_pem_files(&sni.hostnames, cp, kp) {
+                                Ok(()) => {
+                                    println!(
+                                        "[TLS] Hot-reloaded SNI cert for {:?} from {}",
+                                        sni.hostnames, sni.cert_pem
+                                    );
+                                    last_sni[idx] = cur;
+                                }
+                                Err(e) => eprintln!(
+                                    "[TLS] SNI cert reload failed for {:?}: {e}",
+                                    sni.hostnames
+                                ),
+                            }
+                        }
                     }
                 }
-            }
-        });
+            });
+        }
     }
 
     // 4) Port :80 ACME HTTP-01 Responder + Automatic HTTPS 301 Redirector
-    let http_bind: SocketAddr = cfg.http_bind.parse().expect("invalid http_bind");
-    let acme_root = if cfg.acme_webroot.is_empty() {
-        None
+    let acme_srv = if !cfg.http_bind.is_empty() {
+        let http_bind: SocketAddr = cfg.http_bind.parse().expect("invalid http_bind");
+        let acme_root = if cfg.acme_webroot.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(&cfg.acme_webroot))
+        };
+        Some(
+            AcmeHttpRedirectServer::spawn(http_bind, https_addr.port(), acme_root)
+                .expect("bind HTTP ACME/redirect listener"),
+        )
     } else {
-        Some(PathBuf::from(&cfg.acme_webroot))
+        None
     };
-    let acme_srv = AcmeHttpRedirectServer::spawn(http_bind, https_addr.port(), acme_root)
-        .expect("bind HTTP ACME/redirect listener");
 
     println!("=========================================================================");
     println!("  REDEEMEDAEGIS PRODUCTION EDGE PoP // {}", cfg.domain);
@@ -169,11 +261,41 @@ fn main() {
     println!("  newnet NodeId   : {}", pop_ident.node_id);
     println!("  X25519 Pubkey   : {}", hex::encode(pop_ident.x25519_pub()));
     println!("  ASM Backend     : {}", aegis_asm::active_backend());
-    println!("  HTTPS (TLS 1.3) : https://{}", https_addr);
-    println!("  HTTP / ACME-01  : http://{} -> 301 HTTPS", acme_srv.listen_addr);
-    println!("  Origin Tunnel   : udp://{} (Noise_IK + Forward PQ-PSK + Anti-Replay)", pop.tunnel.local_addr);
-    println!("  AuthoritativeDNS: udp://{} (Ed25519 DNSSEC)", dns_srv.udp_addr);
-    println!("  DoH (RFC 8484)  : https://{}/dns-query", https_addr);
+    println!("  HTTPS (TLS 1.3) : https://{} (SNI certs: {})", https_addr, cfg.sni_certs.len());
+    if let Some(ref acme) = acme_srv {
+        println!("  HTTP / ACME-01  : http://{} -> 301 HTTPS", acme.listen_addr);
+    }
+    println!(
+        "  Origin Tunnel   : udp://{} (Noise_IK + Forward PQ-PSK + PT_NACK)",
+        pop.tunnel.local_addr
+    );
+    if let Some(ref ds) = dns_srv {
+        println!("  AuthoritativeDNS: udp://{} (Ed25519 DNSSEC)", ds.udp_addr);
+    } else {
+        println!("  AuthoritativeDNS: disabled (external DNS e.g. Porkbun)");
+    }
+    if !cfg.vhosts.is_empty() {
+        println!("  Virtual Hosts   : {}", cfg.vhosts.len());
+        for vh in &cfg.vhosts {
+            let mode = if let Some(ref r) = vh.redirect {
+                format!("redirect({}) -> {}", vh.redirect_status, r)
+            } else if let Some(ref s) = vh.static_dir {
+                format!("direct-stream({})", s)
+            } else {
+                format!(
+                    "origin({}, cache={})",
+                    vh.origin.as_deref().unwrap_or("maglev-pool"),
+                    vh.cache
+                )
+            };
+            let aliases = if vh.aliases.is_empty() {
+                String::new()
+            } else {
+                format!(" (+{})", vh.aliases.join(", "))
+            };
+            println!("    - {}{} => {}", vh.host, aliases, mode);
+        }
+    }
     println!("=========================================================================");
     println!("Waiting for outbound aegis-origin tunnel connections... (Ctrl+C to stop)");
 

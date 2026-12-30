@@ -336,3 +336,221 @@ fn transit_dnssec_rrsig_rejects_expired_and_premature_replays() {
     // Premature (before inception) -> REJECTED!
     assert!(!verify_response_rrsig_at(&resp, &eng.verifying_key(), now - 3600).unwrap());
 }
+
+#[test]
+fn audit_v03_blocks_waf_bypass_prefix_smuggling_unknown_hosts_open_redirects_and_hidden_file_leaks() {
+    use std::collections::HashMap;
+    use std::fs;
+
+    use aegis_ddos::ShieldConfig;
+    use aegis_edge::config::VhostSpec;
+    use aegis_edge::origin_proxy::{resolve_confined_static_file, serve_static_dir};
+    use aegis_edge::pop::EdgePop;
+    use aegis_edge::tls::AcmeHttpRedirectServer;
+    use aegis_tunnel::{TunnelHttpRequest, TunnelHttpResponse, TunnelKeypair, TunnelOriginHandle};
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("redeemed_aegis_audit_v03_{ts}"));
+    let site_dir = dir.join("site");
+    fs::create_dir_all(&site_dir).unwrap();
+    fs::write(site_dir.join("index.html"), "<h1>Safe</h1>").unwrap();
+    fs::write(
+        site_dir.join("_headers"),
+        "/index.html\n  X-Strict-Rule: enforced\n/*\n  X-Frame-Options: DENY\n",
+    )
+    .unwrap();
+    fs::write(dir.join("secret.txt"), "SHOULD_NEVER_BE_READ").unwrap();
+
+    // [M-05] Hidden file case-insensitivity, NTFS ADS (`::$DATA`), encoded traversal & `//` normalization
+    assert_eq!(resolve_confined_static_file(&site_dir, "/_headers").unwrap_err(), 404);
+    assert_eq!(resolve_confined_static_file(&site_dir, "/_HEADERS").unwrap_err(), 404);
+    assert_eq!(resolve_confined_static_file(&site_dir, "/_Headers").unwrap_err(), 404);
+    assert_eq!(resolve_confined_static_file(&site_dir, "/_headers::$DATA").unwrap_err(), 403);
+    assert_eq!(resolve_confined_static_file(&site_dir, "/%2e%2e/secret.txt").unwrap_err(), 403);
+    assert_eq!(resolve_confined_static_file(&site_dir, "/%2e%2e%2fsecret.txt").unwrap_err(), 403);
+    assert_eq!(resolve_confined_static_file(&site_dir, "/index.html::$DATA").unwrap_err(), 403);
+
+    // Double-slash path still receives `_headers` security rules!
+    let r_dbl = serve_static_dir(
+        &site_dir,
+        TunnelHttpRequest {
+            req_id: 1,
+            method: "GET".into(),
+            target: "//index.html".into(),
+            headers: vec![],
+            body: vec![],
+        },
+    );
+    assert_eq!(r_dbl.status, 200);
+    assert!(r_dbl
+        .headers
+        .iter()
+        .any(|(k, v)| k == "X-Strict-Rule" && v == "enforced"));
+
+    // Boot hardened EdgePop with reject_unknown_hosts=true + billing waf_bypass_paths=["/webhooks/stripe"]
+    let pop_id = NewnetIdentity::generate("pop-audit");
+    let orig_id = NewnetIdentity::generate("orig-audit");
+    let pq_psk = [0xE1u8; 32];
+    let mut allowed = HashMap::new();
+    allowed.insert("orig-audit".to_string(), orig_id.x25519_pub());
+
+    let pop = EdgePop::spawn(
+        "pop-audit",
+        &pop_id.node_id,
+        "us-east",
+        "127.0.0.1:0".parse().unwrap(),
+        TunnelKeypair::from_newnet_identity(&pop_id),
+        allowed,
+        pq_psk,
+        [0xE2u8; 32],
+        Arc::new(DnsEngine::new("guerrillacite.com")),
+        ShieldConfig::default(),
+        false,
+    )
+    .unwrap();
+    pop.set_worker_enabled(false);
+    pop.set_reject_unknown_hosts(true);
+
+    let mut vh_bill = VhostSpec::new("billing.guerrillacite.com");
+    vh_bill.origin = Some("orig-audit".into());
+    vh_bill.cache = false;
+    vh_bill.waf_bypass_paths = vec!["/webhooks/stripe".into()];
+    pop.add_vhost(vh_bill);
+
+    let mut vh_redir = VhostSpec::new("guerillacite.com");
+    vh_redir.redirect = Some("https://guerrillacite.com".into());
+    pop.add_vhost(vh_redir);
+
+    let orig = TunnelOriginHandle::connect(
+        "orig-audit",
+        pop.tunnel.local_addr,
+        TunnelKeypair::from_newnet_identity(&orig_id),
+        pop_id.x25519_pub(),
+        pq_psk,
+        |req| TunnelHttpResponse {
+            req_id: req.req_id,
+            status: 200,
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: b"{\"ok\":true}".to_vec(),
+        },
+    )
+    .unwrap();
+
+    // [M-04] Unknown Host header MUST return 421 Misdirected Request with ZERO origin fetch & ZERO cache entry!
+    let r_unk = http_request(
+        pop.http_addr,
+        "GET",
+        "/",
+        &[("Host", "203.0.113.10"), ("User-Agent", "Mozilla/5.0"), ("Accept", "*/*")],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(r_unk.status, 421, "unknown Host must be rejected with 421");
+    assert_eq!(pop.telemetry().origin_fetches, 0);
+    assert_eq!(pop.telemetry().cache_entries, 0);
+
+    // [M-01] WAF bypass MUST require exact path match, empty query, and zero traversal!
+    let ssti_body = b"{\"note\":\"{{7*7}}\"}";
+    // 1) Exact `/webhooks/stripe` with empty query -> allowed (HMAC verified by app)
+    let r_exact = http_request(
+        pop.http_addr,
+        "POST",
+        "/webhooks/stripe",
+        &[
+            ("Host", "billing.guerrillacite.com"),
+            ("User-Agent", "Stripe/1.0"),
+            ("Accept", "*/*"),
+        ],
+        ssti_body,
+    )
+    .unwrap();
+    assert_eq!(r_exact.status, 200);
+
+    // 2) Prefix smuggling `/webhooks/stripe_evil` -> MUST BE BLOCKED (403)!
+    let r_pfx = http_request(
+        pop.http_addr,
+        "POST",
+        "/webhooks/stripe_evil",
+        &[
+            ("Host", "billing.guerrillacite.com"),
+            ("User-Agent", "Mozilla/5.0"),
+            ("Accept", "*/*"),
+        ],
+        ssti_body,
+    )
+    .unwrap();
+    assert_eq!(r_pfx.status, 403, "prefix smuggling must NOT bypass WAF");
+
+    // 3) Traversal smuggling `/webhooks/stripe/../admin` -> MUST BE BLOCKED (403)!
+    let r_trav = http_request(
+        pop.http_addr,
+        "POST",
+        "/webhooks/stripe/../admin",
+        &[
+            ("Host", "billing.guerrillacite.com"),
+            ("User-Agent", "Mozilla/5.0"),
+            ("Accept", "*/*"),
+        ],
+        ssti_body,
+    )
+    .unwrap();
+    assert_eq!(r_trav.status, 403, "path traversal must NOT bypass WAF");
+
+    // 4) Non-empty query `/webhooks/stripe?q=1%20UNION%20SELECT%201` -> MUST BE BLOCKED (403)!
+    let r_qry = http_request(
+        pop.http_addr,
+        "GET",
+        "/webhooks/stripe?q=1%20UNION%20SELECT%201",
+        &[
+            ("Host", "billing.guerrillacite.com"),
+            ("User-Agent", "Mozilla/5.0"),
+            ("Accept", "*/*"),
+        ],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(r_qry.status, 403, "query-string attack on bypass path must NOT bypass WAF");
+
+    // [M-03] Redirect sanitization: leading `//evil.com` collapses cleanly; empty/invalid Host on :80 returns 400!
+    // Clear WAF strikes accrued by 127.0.0.1 during the 3 attack probes above so DdosShield allows this probe.
+    pop.ddos.clear_bans();
+    let r_open = http_request(
+        pop.http_addr,
+        "GET",
+        "//evil.com/phish",
+        &[
+            ("Host", "guerillacite.com"),
+            ("User-Agent", "Mozilla/5.0"),
+            ("Accept", "*/*"),
+        ],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(r_open.status, 301);
+    assert_eq!(
+        r_open.header("location"),
+        Some("https://guerrillacite.com/evil.com/phish")
+    );
+
+    let acme = AcmeHttpRedirectServer::spawn("127.0.0.1:0".parse().unwrap(), 443, None).unwrap();
+    let r_badhost = http_request(
+        acme.listen_addr,
+        "GET",
+        "//evil.com",
+        &[("Host", "!!!")],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        r_badhost.status, 400,
+        "empty sanitized Host on :80 redirector must return 400, never open-redirect!"
+    );
+
+    acme.stop();
+    orig.stop();
+    pop.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}

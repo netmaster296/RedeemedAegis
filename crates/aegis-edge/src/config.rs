@@ -1,8 +1,11 @@
 //! Persistent Site Configuration (`aegis.toml`) & `newnet` Identity Keyfile Manager.
 //!
-//! Enables deploying RedeemedAegis for any real domain (e.g. `guerrillacite.com`)
-//! with persistent cryptographic identities (`NEWNET-CERT1`), DNS zones, custom
-//! WAF rules, TLS certificates, and outbound-only `aegis-origin` connectors.
+//! Enables deploying RedeemedAegis for real multi-domain production workloads
+//! (e.g. `guerrillacite.com`, `billing.guerrillacite.com`, `downloads.guerrillacite.com`,
+//! `guerillacite.com`, `guerrillalawfare.legal`, `guerillalawfare.legal`) with
+//! persistent cryptographic identities (`NEWNET-CERT1`), multi-cert SNI TLS 1.3,
+//! per-host routing/redirects/large-file streaming, DNS zones, custom WAF rules,
+//! and outbound-only `aegis-origin` connectors.
 
 #![forbid(unsafe_code)]
 
@@ -16,6 +19,69 @@ use aegis_dns::{DnsEngine, DnsRecord, RData};
 use aegis_tunnel::NewnetIdentity;
 use aegis_waf::{CustomRule, WafMode};
 use rand::RngCore;
+
+/// Strip `#` comments outside of double-quoted strings so URLs or headers
+/// containing `#` (e.g. `https://guerrillacite.com/#download`) parse intact.
+fn strip_toml_comment(raw: &str) -> &str {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in raw.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            '#' if !in_quotes => return raw[..idx].trim(),
+            _ => {}
+        }
+    }
+    raw.trim()
+}
+
+fn unquote_toml_val(raw: &str) -> String {
+    let s = raw.trim();
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        let inner = &s[1..s.len() - 1];
+        // Only unescape `\"` so Windows paths like `C:\temp\new\cert.pem` stay intact.
+        inner.replace("\\\"", "\"")
+    } else {
+        s.to_string()
+    }
+}
+
+fn parse_csv_list(val: &str) -> Vec<String> {
+    val.split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Write sensitive private key material with mode `0600` on Unix so secrets
+/// are never world-readable even momentarily at creation time.
+fn write_private_file(path: &Path, content: &[u8]) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| format!("write private file {}: {e}", path.display()))?;
+        f.write_all(content)
+            .map_err(|e| format!("write private file {}: {e}", path.display()))?;
+        return Ok(());
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, content)
+            .map_err(|e| format!("write private file {}: {e}", path.display()))
+    }
+}
 
 /// Load a persistent 32-byte `newnet` identity secret from `path`, or generate
 /// and save a fresh cryptographic identity if the file does not exist.
@@ -31,7 +97,10 @@ pub fn load_or_create_identity(service_name: &str, path: &Path) -> Result<Newnet
         let bytes = hex::decode(hex_line)
             .map_err(|e| format!("invalid hex in {}: {e}", path.display()))?;
         if bytes.len() != 32 {
-            return Err(format!("keyfile {} must be 32 bytes (64 hex chars)", path.display()));
+            return Err(format!(
+                "keyfile {} must be 32 bytes (64 hex chars)",
+                path.display()
+            ));
         }
         let mut secret = [0u8; 32];
         secret.copy_from_slice(&bytes);
@@ -59,7 +128,7 @@ pub fn load_or_create_identity(service_name: &str, path: &Path) -> Result<Newnet
             hex::encode(secret)
         );
         secure_zero(&mut secret);
-        fs::write(path, content).map_err(|e| format!("write keyfile {}: {e}", path.display()))?;
+        write_private_file(path, content.as_bytes())?;
         Ok(id)
     }
 }
@@ -83,6 +152,50 @@ pub struct DnsRecordSpec {
 }
 
 #[derive(Clone, Debug)]
+pub struct SniCertSpec {
+    pub hostnames: Vec<String>,
+    pub cert_pem: String,
+    pub key_pem: String,
+}
+
+/// Per-Host virtual routing rule on `aegis-pop`.
+#[derive(Clone, Debug)]
+pub struct VhostSpec {
+    pub host: String,
+    pub aliases: Vec<String>,
+    /// Route to a specific connected `aegis-origin` ID (or `None` for Maglev pool).
+    pub origin: Option<String>,
+    /// Direct zero-RAM streaming static/downloads directory on `aegis-pop`.
+    pub static_dir: Option<String>,
+    /// Permanent HTTP redirect target base (e.g. `https://guerrillacite.com`).
+    pub redirect: Option<String>,
+    pub redirect_status: u16,
+    pub preserve_path: bool,
+    pub cache: bool,
+    pub waf_bypass_paths: Vec<String>,
+    pub download_attachments: bool,
+    pub headers: Vec<(String, String)>,
+}
+
+impl VhostSpec {
+    pub fn new(host: impl Into<String>) -> Self {
+        Self {
+            host: host.into(),
+            aliases: Vec::new(),
+            origin: None,
+            static_dir: None,
+            redirect: None,
+            redirect_status: 301,
+            preserve_path: true,
+            cache: true,
+            waf_bypass_paths: Vec::new(),
+            download_attachments: true,
+            headers: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct PopConfig {
     pub domain: String,
     pub pop_id: String,
@@ -97,15 +210,20 @@ pub struct PopConfig {
     pub key_pem: String,
     pub acme_webroot: String,
     pub auto_self_signed: bool,
+    pub sni_certs: Vec<SniCertSpec>,
     pub pop_key_file: String,
     pub pq_psk_hex: String,
     pub gossip_secret_hex: String,
     pub waf_mode: String,
     pub under_attack_mode: bool,
     pub trust_client_ip_headers: bool,
+    pub reject_unknown_hosts: Option<bool>,
+    pub origin_timeout_secs: u64,
+    pub enable_default_worker: bool,
     pub per_ip_rps: u64,
     pub per_ip_burst: u64,
     pub allowed_origins: HashMap<String, String>, // origin_id -> x25519_pub_hex
+    pub vhosts: Vec<VhostSpec>,
     pub dns_records: Vec<DnsRecordSpec>,
     pub dns_blocklist: Vec<String>,
     pub waf_custom_rules: Vec<(String, String)>, // (rule_id, dsl_expr)
@@ -127,15 +245,20 @@ impl PopConfig {
             key_pem: String::new(),
             acme_webroot: String::new(),
             auto_self_signed: true,
+            sni_certs: Vec::new(),
             pop_key_file: "pop.key".into(),
             pq_psk_hex: String::new(),
             gossip_secret_hex: String::new(),
             waf_mode: "enforce".into(),
             under_attack_mode: false,
             trust_client_ip_headers: false,
+            reject_unknown_hosts: None,
+            origin_timeout_secs: 15,
+            enable_default_worker: false,
             per_ip_rps: 200,
             per_ip_burst: 400,
             allowed_origins: HashMap::new(),
+            vhosts: Vec::new(),
             dns_records: Vec::new(),
             dns_blocklist: Vec::new(),
             waf_custom_rules: Vec::new(),
@@ -143,19 +266,50 @@ impl PopConfig {
 
         let mut section = String::new();
         for (lineno, raw_line) in input.lines().enumerate() {
-            let line = raw_line.split('#').next().unwrap_or("").trim();
+            let line = strip_toml_comment(raw_line);
             if line.is_empty() {
                 continue;
             }
             if line.starts_with('[') && line.ends_with(']') {
                 section = line[1..line.len() - 1].trim().to_ascii_lowercase();
+                if let Some(host) = section.strip_prefix("vhost.") {
+                    let h = host.trim().trim_matches('"').to_string();
+                    if !h.is_empty() && !cfg.vhosts.iter().any(|v| v.host == h) {
+                        cfg.vhosts.push(VhostSpec::new(h));
+                    }
+                }
                 continue;
             }
             let Some((k_raw, v_raw)) = line.split_once('=') else {
                 return Err(format!("config parse error on line {}: '{line}'", lineno + 1));
             };
             let key = k_raw.trim();
-            let val = v_raw.trim().trim_matches('"').to_string();
+            let val = unquote_toml_val(v_raw);
+
+            if let Some(host_raw) = section.strip_prefix("vhost.") {
+                let host = host_raw.trim().trim_matches('"');
+                if let Some(vh) = cfg.vhosts.iter_mut().find(|v| v.host == host) {
+                    match key {
+                        "aliases" => vh.aliases.extend(parse_csv_list(&val)),
+                        "origin" => vh.origin = Some(val),
+                        "static_dir" => vh.static_dir = Some(val),
+                        "redirect" => vh.redirect = Some(val),
+                        "redirect_status" => vh.redirect_status = val.parse().unwrap_or(301),
+                        "preserve_path" => vh.preserve_path = val == "true",
+                        "cache" => vh.cache = val == "true",
+                        "waf_bypass_paths" => vh.waf_bypass_paths.extend(parse_csv_list(&val)),
+                        "download_attachments" => vh.download_attachments = val == "true",
+                        "header" => {
+                            if let Some((hk, hv)) = val.split_once(':') {
+                                vh.headers
+                                    .push((hk.trim().to_string(), hv.trim().to_string()));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                continue;
+            }
 
             match section.as_str() {
                 "site" => match key {
@@ -163,6 +317,9 @@ impl PopConfig {
                     "pop_id" => cfg.pop_id = val,
                     "region" => cfg.region = val,
                     "trust_client_ip_headers" => cfg.trust_client_ip_headers = val == "true",
+                    "reject_unknown_hosts" => cfg.reject_unknown_hosts = Some(val == "true"),
+                    "origin_timeout_secs" => cfg.origin_timeout_secs = val.parse().unwrap_or(15),
+                    "enable_default_worker" => cfg.enable_default_worker = val == "true",
                     _ => {}
                 },
                 "listen" => match key {
@@ -181,6 +338,22 @@ impl PopConfig {
                     "auto_self_signed" => cfg.auto_self_signed = val == "true",
                     _ => {}
                 },
+                "tls.sni" => {
+                    if key == "cert" {
+                        // Format: "host1,host2 | /path/fullchain.pem | /path/privkey.pem"
+                        let parts: Vec<&str> = val.split('|').map(str::trim).collect();
+                        if parts.len() == 3 {
+                            let hostnames = parse_csv_list(parts[0]);
+                            if !hostnames.is_empty() {
+                                cfg.sni_certs.push(SniCertSpec {
+                                    hostnames,
+                                    cert_pem: parts[1].to_string(),
+                                    key_pem: parts[2].to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
                 "keys" => match key {
                     "pop_key_file" => cfg.pop_key_file = val,
                     "pq_psk_hex" => cfg.pq_psk_hex = val,
@@ -291,7 +464,11 @@ impl PopConfig {
                     let mut sp = r.value.splitn(3, ' ');
                     let flags: u8 = sp.next().and_then(|s| s.parse().ok()).unwrap_or(0);
                     let tag = sp.next().unwrap_or("issue").to_string();
-                    let val = sp.next().unwrap_or("letsencrypt.org").trim_matches('"').to_string();
+                    let val = sp
+                        .next()
+                        .unwrap_or("letsencrypt.org")
+                        .trim_matches('"')
+                        .to_string();
                     RData::Caa { flags, tag, value: val }
                 }
                 other => return Err(format!("unsupported DNS record type '{other}'")),
@@ -310,6 +487,15 @@ impl PopConfig {
 }
 
 #[derive(Clone, Debug)]
+pub struct OriginVhostSpec {
+    pub host: String,
+    pub aliases: Vec<String>,
+    pub static_dir: String,
+    pub upstream_http: String,
+    pub upstream_timeout_secs: u64,
+}
+
+#[derive(Clone, Debug)]
 pub struct OriginConfig {
     pub origin_id: String,
     pub origin_key_file: String,
@@ -318,6 +504,8 @@ pub struct OriginConfig {
     pub pq_psk_hex: String,
     pub upstream_http: String,
     pub static_dir: String,
+    pub upstream_timeout_secs: u64,
+    pub vhosts: Vec<OriginVhostSpec>,
 }
 
 impl OriginConfig {
@@ -330,15 +518,49 @@ impl OriginConfig {
             pq_psk_hex: String::new(),
             upstream_http: String::new(),
             static_dir: String::new(),
+            upstream_timeout_secs: 15,
+            vhosts: Vec::new(),
         };
+        let mut section = String::new();
         for raw_line in input.lines() {
-            let line = raw_line.split('#').next().unwrap_or("").trim();
-            if line.is_empty() || line.starts_with('[') {
+            let line = strip_toml_comment(raw_line);
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                section = line[1..line.len() - 1].trim().to_ascii_lowercase();
+                if let Some(host_raw) = section.strip_prefix("vhost.") {
+                    let h = host_raw.trim().trim_matches('"').to_string();
+                    if !h.is_empty() && !cfg.vhosts.iter().any(|v| v.host == h) {
+                        cfg.vhosts.push(OriginVhostSpec {
+                            host: h,
+                            aliases: Vec::new(),
+                            static_dir: String::new(),
+                            upstream_http: String::new(),
+                            upstream_timeout_secs: cfg.upstream_timeout_secs,
+                        });
+                    }
+                }
                 continue;
             }
             if let Some((k, v)) = line.split_once('=') {
                 let key = k.trim();
-                let val = v.trim().trim_matches('"').to_string();
+                let val = unquote_toml_val(v);
+                if let Some(host_raw) = section.strip_prefix("vhost.") {
+                    let host = host_raw.trim().trim_matches('"');
+                    if let Some(vh) = cfg.vhosts.iter_mut().find(|v| v.host == host) {
+                        match key {
+                            "aliases" => vh.aliases.extend(parse_csv_list(&val)),
+                            "static_dir" => vh.static_dir = val,
+                            "upstream_http" => vh.upstream_http = val,
+                            "upstream_timeout_secs" => {
+                                vh.upstream_timeout_secs = val.parse().unwrap_or(15)
+                            }
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
                 match key {
                     "origin_id" => cfg.origin_id = val,
                     "origin_key_file" => cfg.origin_key_file = val,
@@ -347,6 +569,7 @@ impl OriginConfig {
                     "pq_psk_hex" => cfg.pq_psk_hex = val,
                     "upstream_http" => cfg.upstream_http = val,
                     "static_dir" => cfg.static_dir = val,
+                    "upstream_timeout_secs" => cfg.upstream_timeout_secs = val.parse().unwrap_or(15),
                     _ => {}
                 }
             }
@@ -355,8 +578,8 @@ impl OriginConfig {
     }
 
     pub fn from_file(path: &Path) -> Result<Self, String> {
-        let text =
-            fs::read_to_string(path).map_err(|e| format!("read origin config {}: {e}", path.display()))?;
+        let text = fs::read_to_string(path)
+            .map_err(|e| format!("read origin config {}: {e}", path.display()))?;
         Self::parse_str(&text)
     }
 }
@@ -402,7 +625,7 @@ pub fn init_site_bundle(
     let cert_pem_path = out_dir.join("fullchain.pem");
     let key_pem_path = out_dir.join("privkey.pem");
     fs::write(&cert_pem_path, cert_pem).map_err(|e| e.to_string())?;
-    fs::write(&key_pem_path, key_pem).map_err(|e| e.to_string())?;
+    write_private_file(&key_pem_path, key_pem.as_bytes())?;
 
     let pop_toml = format!(
         "# RedeemedAegis Production Edge PoP Configuration for {domain}\n\
@@ -411,7 +634,9 @@ pub fn init_site_bundle(
          domain = \"{domain}\"\n\
          pop_id = \"pop-primary\"\n\
          region = \"us-east\"\n\
-         trust_client_ip_headers = false\n\n\
+         trust_client_ip_headers = false\n\
+         origin_timeout_secs = 15\n\
+         enable_default_worker = false\n\n\
          [listen]\n\
          http_bind = \"0.0.0.0:80\"\n\
          https_bind = \"0.0.0.0:443\"\n\

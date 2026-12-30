@@ -1,6 +1,11 @@
-# Self-Hosting `guerrillacite.com` (or Any Domain) on RedeemedAegis
+# Self-Hosting `guerrillacite.com` (and Multi-Domain Fleets) on RedeemedAegis
 
-This step-by-step guide walks through replacing Cloudflare for a real domain such as **`guerrillacite.com`** using **RedeemedAegis v0.2** — with native **TLS 1.3 + Let's Encrypt**, an **outbound-only hidden origin (`aegis-origin`)**, **HTTP/1.1 Keep-Alive**, **AVX2 WAF**, **Singleflight caching**, and **Ed25519 DNSSEC**.
+This step-by-step guide walks through replacing Cloudflare completely for a real multi-domain production fleet — such as **`guerrillacite.com`**, **`billing.guerrillacite.com`**, **`downloads.guerrillacite.com`**, **`guerillacite.com`**, **`guerrillalawfare.legal`**, and **`guerillalawfare.legal`** — using **RedeemedAegis v0.3**:
+- **Native TLS 1.3 (`rustls`) + Multi-Domain SNI** with 60-second zero-downtime Let's Encrypt certificate hot-reloading (`[tls.sni]`)
+- **Per-Host Virtual Routing (`[vhost.<host>]`)**: hidden `newnet` origins, permanent `301` redirects, and **direct zero-RAM large-file streaming (`Range`/`206` Partial Content)** for gigabyte-scale installers (`1.42 GB` `.exe`)
+- **Cloudflare Pages-compatible `_headers`** security headers + strict unknown-`Host` (`421`) rejection
+- **Outbound-only multi-vhost `aegis-origin`** with `PT_NACK` WAN fragment recovery, concurrent bounded worker threads, and `PT_PING`/`PT_PONG` auto-healing
+- **AVX2 WAF**, hierarchical DDoS shield, Singleflight edge caching, and optional Ed25519 DNSSEC
 
 ---
 
